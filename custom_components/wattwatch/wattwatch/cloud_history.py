@@ -136,6 +136,7 @@ def parse_day(series: list[dict[str, Any]], tz: dt.tzinfo) -> list[dict[str, Any
             continue
         if registers.powered_down(rows[stamp]):
             continue  # the inverter switching off: grid, battery and PV all at 0 V
+        registers.real_power(rows[stamp])
         out.append({"ts": local.timestamp(), "source": "cloud", **rows[stamp]})
     return out
 

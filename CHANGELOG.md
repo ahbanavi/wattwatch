@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.1
+
+- **Grid power, and battery power during an outage, are watts now.** The inverter makes the two add up to the load's
+  apparent power (VA), so they read 80-200 W too high in a house with a 230-600 W load. The load's own watts take the
+  VA's place. The daily battery discharge, added up from battery power, comes down with it. The first start corrects
+  the readings already stored and makes their hourly summaries again. An inverter whose two values do not add up to the
+  VA is left alone, and so is a reading with PV power: not checked there. See
+  [docs/protocol.md](docs/protocol.md#register-map).
+- The edge is unchanged.
+
 ## 0.8.0
 
 - **Bluetooth.** wattwatch can read an inverter over the stick's own Bluetooth, with nothing redirected and the

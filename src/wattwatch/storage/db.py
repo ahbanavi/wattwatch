@@ -111,6 +111,7 @@ class Database:
                 conn.execute(f"ALTER TABLE samples ADD COLUMN {col} REAL")
         conn.commit()
         self._add_rollups(conn)
+        self._real_power(conn)
         self._conn = conn
 
     @staticmethod
@@ -128,6 +129,29 @@ class Database:
             f"UPDATE rollup_hourly SET ({', '.join(f'{f}_avg, {f}_min, {f}_max' for f in new)}) = "
             f"(SELECT {', '.join(f'ROUND(AVG({f}), 3), MIN({f}), MAX({f})' for f in new)} FROM samples "
             "WHERE device_id = rollup_hourly.device_id AND ts >= hour AND ts < hour + 3600)")
+        conn.commit()
+
+    @staticmethod
+    def _real_power(conn: sqlite3.Connection) -> None:
+        """Once per database: registers.real_power for the readings stored before it existed. Their hourly summaries
+        are dropped, and rollup.catch_up makes them again; hours whose readings are pruned keep theirs. To undo it,
+        add load_apparent_power - load_power back."""
+        if conn.execute("SELECT 1 FROM kv WHERE key='real_power'").fetchone():
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        done = conn.execute("""
+            UPDATE samples SET
+                grid_power = CASE WHEN grid_power > 0
+                    THEN MAX(grid_power - (load_apparent_power - load_power), 0) ELSE grid_power END,
+                battery_power = CASE WHEN grid_power <= 0 AND battery_power > 0
+                    THEN MAX(battery_power - (load_apparent_power - load_power), 0) ELSE battery_power END
+            WHERE load_apparent_power > load_power AND COALESCE(pv_total_power, 0) = 0
+                AND 4 * (grid_power + battery_power) >= 3 * load_apparent_power + load_power""").rowcount
+        if done:
+            log.info("grid and battery power of %d stored readings corrected to watts", done)
+            conn.execute("DELETE FROM rollup_hourly WHERE hour > (SELECT MIN(ts) FROM samples "
+                         "WHERE samples.device_id = rollup_hourly.device_id) - 3600")
+        conn.execute("INSERT INTO kv (key, value, ts) VALUES ('real_power', ?, ?)", (str(done), time.time()))
         conn.commit()
 
     async def open(self) -> None:

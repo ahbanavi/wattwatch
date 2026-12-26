@@ -192,3 +192,24 @@ def test_member_blocks_cover_everything_their_span_decodes():
             for a in [registers.STATE_ADDR, registers.CHARGE_STAGE_ADDR, *specs]:
                 if start <= a < start + count:
                     assert covered(a), hex(a)
+
+
+def power(grid: int, battery: int, watts: int, va: int, pv: int = 0) -> tuple[int, int]:
+    """Grid and battery power as wattwatch shows them, from what the inverter reports (import and charge negative)."""
+    r = registers.decode({0x0053: -grid & 0xFFFF, 0x0085: battery & 0xFFFF, 0x005B: watts, 0x005C: va,
+                          registers.BY_KEY["pv_total_power"].address: pv})
+    assert r["load_power"] == watts and r["load_apparent_power"] == va
+    return r["grid_power"], r["battery_power"]
+
+
+def test_grid_and_battery_power_are_watts_not_va():
+    """Values a MARSRIVA reported in 2026-12."""
+    assert power(430, 0, 232, 430) == (232, 0)  # on grid, battery full
+    assert power(1382, -963, 207, 419) == (1170, -963)  # charging: only the load's share changes
+    assert power(0, 768, 666, 768) == (0, 666)  # an outage: the battery feeds the load
+    assert power(0, 0, 200, 300) == (0, 0)  # between the two
+    assert power(50, 0, 200, 300) == (50, 0)  # the load changed between two reads: nothing to go by
+    assert power(232, 0, 232, 430) == (232, 0)  # an inverter that reports real watts
+    assert power(247, 0, 232, 430) == (247, 0)  # the same, with its own use
+    assert power(430, 0, 232, 430, pv=300) == (430, 0)  # not checked with PV
+    assert registers.decode({0x0053: -430 & 0xFFFF})["grid_power"] == 430  # one block: nothing to go by

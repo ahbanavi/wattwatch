@@ -71,6 +71,44 @@ async def test_new_register_gets_its_column_on_open(tmp_path):
     await d.close()
 
 
+async def test_stored_grid_and_battery_power_become_watts_once(tmp_path):
+    path = tmp_path / "old.db"
+    hour = hour_start(time.time()) - 5 * HOUR
+    d = Database(path)
+    await d.open()
+    for i in range(3):
+        d.add_sample("inverter", reading(hour + i * 60, grid_power=430, load_power=232, load_apparent_power=430))
+        d.add_sample("inverter", reading(hour + HOUR + i * 60, grid_voltage=0.0, grid_power=0, battery_power=768,
+                                         load_power=666, load_apparent_power=768))
+    d.add_sample("inverter", reading(hour + 2 * HOUR, grid_power=1382, battery_power=-963, load_power=207,
+                                     load_apparent_power=419))
+    d.add_sample("inverter", reading(hour + 2 * HOUR + 60, grid_power=430, load_power=232, load_apparent_power=430,
+                                     pv_total_power=300))
+    d.add_sample("inverter", reading(hour + 2 * HOUR + 120, grid_power=430))  # no apparent power
+    d.add_sample("inverter", reading(hour + 2 * HOUR + 180, grid_power=247, load_power=232, load_apparent_power=430))
+    await d.flush()
+    await rollup(d, "inverter", hour)
+    old = hour - 48 * HOUR  # its readings are pruned: only the summary is left
+    d.conn.execute("INSERT INTO rollup_hourly (device_id, hour, n, grid_power_avg) VALUES ('inverter', ?, 1, 999)",
+                   (old,))
+    d.conn.execute("DELETE FROM kv WHERE key='real_power'")  # as if written by a version before it
+    d.conn.commit()
+    await d.close()
+
+    for _ in range(2):  # the second start changes nothing
+        d = Database(path)
+        await d.open()
+        rows = await d.samples("inverter")
+        assert [r["grid_power"] for r in rows] == [232] * 3 + [0] * 3 + [1170, 430, 430, 247]
+        assert [r["battery_power"] for r in rows] == [0] * 3 + [666] * 3 + [-963, 0, 0, 0]
+        await catch_up(d)
+        hours = {r["hour"]: r for r in await d.query("SELECT * FROM rollup_hourly")}
+        assert hours[old]["grid_power_avg"] == 999
+        assert hours[hour]["grid_power_avg"] == 232 and hours[hour + HOUR]["battery_power_avg"] == 666
+        assert hours[hour + 2 * HOUR]["n"] == 4
+        await d.close()
+
+
 async def test_new_hourly_value_is_filled_from_stored_readings(tmp_path):
     path = tmp_path / "old.db"
     hour = hour_start(time.time()) - 5 * HOUR
