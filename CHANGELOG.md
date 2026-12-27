@@ -8,7 +8,12 @@
   the readings already stored and makes their hourly summaries again. An inverter whose two values do not add up to the
   VA is left alone, and so is a reading with PV power: not checked there. See
   [docs/protocol.md](docs/protocol.md#register-map).
-- The edge is unchanged.
+- After a restart behind the edge, the inverter is registered with the cloud again even when the cloud connection or
+  the stored registration takes longer than 20 s. Before, wattwatch gave up and the vendor app could list the inverter
+  offline until the next cloud session.
+- Stopping wattwatch on Python 3.11 no longer hangs when the stick goes at the same moment. The Docker image has 3.12
+  and was not affected.
+- The edge works as before in the Docker image; no need to update it.
 
 ## 0.8.0
 

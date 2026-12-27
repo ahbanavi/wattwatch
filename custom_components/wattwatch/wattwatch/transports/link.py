@@ -35,6 +35,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
+from ..aio import wait_for
 from ..protocol import modbus, safety, stick
 
 log = logging.getLogger(__name__)
@@ -59,6 +60,7 @@ CLOUD_WAIT = 15.0  # a stick that connects before the cloud relay is up waits th
 # behind the edge) gets the stick's last registration again after this long: the cloud lists the inverter
 # offline until a registration arrives in the session, and the stick only registers when it connects.
 REGISTER_AGAIN_AFTER = CLOUD_WAIT + 5.0
+REGISTER_AGAIN_CHECK = 1.0  # then look this often whether the relay is up and the last registration known
 REQUEST_TIMEOUT = 15.0
 # The vendor's broker never sends the stick a request before the stick is done with the last one: the stick
 # answers, waits for the broker's acknowledgement of the answer, and only then acknowledges the request. A
@@ -241,7 +243,7 @@ class StickLink:
             ack = None
             try:
                 ack = await self._send_local(suffix, message)
-                content = await asyncio.wait_for(fut, timeout)
+                content = await wait_for(fut, timeout)
                 await self._settle(ack)
             except TimeoutError as e:
                 self.stats["request_errors"] += 1
@@ -467,10 +469,13 @@ class StickLink:
 
     async def _register_again(self, session: int) -> None:
         await asyncio.sleep(REGISTER_AGAIN_AFTER)
-        if (session != self._cloud_session or self._session_registered or not self.saved_register
-                or self.cloud_mode == CloudMode.OFF or not self.publish
-                or not (self.upstream and self.upstream_ready())):
-            return
+        while True:
+            if (session != self._cloud_session or self._session_registered or self.cloud_mode == CloudMode.OFF
+                    or not self.publish):
+                return
+            if self.saved_register and self.upstream and self.upstream_ready():
+                break
+            await asyncio.sleep(REGISTER_AGAIN_CHECK)
         trace = str(uuid.uuid4())
         clock = datetime.now().timestamp() - (self.clock_offset or 0.0)
         message = {**self.saved_register, "traceId": trace,
@@ -525,7 +530,7 @@ class StickLink:
                         return
                     ack = await self.publish(suffix, payload)
                     with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(fut, REQUEST_TIMEOUT)
+                        await wait_for(fut, REQUEST_TIMEOUT)
                     await self._settle(ack)
                 except ConnectionError:
                     pass
