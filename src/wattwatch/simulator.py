@@ -108,6 +108,9 @@ class House:
 def encode(reading: dict) -> dict[int, int]:
     """Register words for a reading (the inverse of registers.decode, for the fake stick)."""
     words: dict[int, int] = {}
+    # As the inverter reports them: with the load's VA in place of its watts (registers.real_power).
+    source = "grid_power" if reading["grid_power"] > 0 else "battery_power"
+    reading = reading | {source: reading[source] + reading["load_apparent_power"] - reading["load_power"]}
     for reg in registers.REGISTERS:
         v = reading.get(reg.key)
         if v is None:

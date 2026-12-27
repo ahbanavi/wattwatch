@@ -92,3 +92,9 @@ Read by a Bluetooth [relay](relay.md) only, on the same unit in 2026-12:
 
 The cloud's "output" values (voltage, current, active and apparent power, percentage) are the load registers
 0x0058-0x005D here.
+
+Grid power (0x0053) and battery power (0x0085) are not watts as the inverter reports them: together they make the
+load's apparent power (0x005C, VA). wattwatch puts the load's watts (0x005B) in the VA's place, in whichever of the two
+feeds the load (`registers.real_power`; checked on the unit above, without PV: 4287 readings in 10 days). A reading
+where they do not add up to the VA, or with PV power, stays as it is. What the inverter itself uses is in neither:
+about 15 W on grid, 50 W on battery there. The raw view shows the registers as they came.

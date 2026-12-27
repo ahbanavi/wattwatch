@@ -49,7 +49,8 @@ REGISTERS: tuple[Reg, ...] = (
     Reg("grid_voltage", "Grid voltage", 0x0050, 0.1, False, "V", "voltage"),
     Reg("grid_current", "Grid current", 0x0051, 0.01, False, "A", "current"),
     Reg("grid_frequency", "Grid frequency", 0x0052, 0.01, False, "Hz", "frequency"),
-    # The inverter reports grid power negative while importing; scale -1 makes import positive.
+    # The inverter reports grid power negative while importing; scale -1 makes import positive. It is not watts yet:
+    # see real_power (battery power too).
     Reg("grid_power", "Grid power", 0x0053, -1, True, "W", "power"),
     # --- Load (inverter output side) ----------------------------------------
     Reg("load_voltage", "Load voltage", 0x0058, 0.1, False, "V", "voltage"),
@@ -415,6 +416,33 @@ def active_bits(words: dict[int, int], spec: tuple[tuple[int, tuple], ...]) -> l
     return out
 
 
+def real_power(reading: dict[str, object]) -> None:
+    """Turn the inverter's grid and battery power into watts, in place.
+
+    The inverter makes them add up to the load's apparent power (VA), not to its watts: on grid 0x0053 is the load's
+    VA plus the charging power, on battery 0x0085 is the load's VA. So whichever of the two feeds the load has the
+    VA in it, and the load's own watts (0x005B) take its place here. The inverter's own use is in neither.
+
+    Checked on a MARSRIVA MR-SPF6.5K (firmware V1.0.40), 4287 readings in 10 days: the two add up to the VA in all of
+    them (92 % to the watt, the rest read moments apart). 149 h on grid: 26 % above the inverter's import counter as
+    reported, 2 % below it after this. On battery: 142 W above the BMS's own reading as reported, 46 W below it after
+    this, which is about what the inverter itself uses.
+
+    A reading where the two do not add up to the VA (nearer the watts by more than a quarter of the way) stays as it
+    is, so an inverter that reports real watts is left alone. So does one with PV power: not checked. storage/db.py
+    does the same to stored readings."""
+    grid, battery, watts, va = (reading.get(k) for k in ("grid_power", "battery_power", "load_power",
+                                                         "load_apparent_power"))
+    if None in (grid, battery, watts, va) or va <= watts or reading.get("pv_total_power"):
+        return
+    if 4 * (grid + battery) < 3 * va + watts:
+        return
+    if grid > 0:
+        reading["grid_power"] = max(grid - (va - watts), 0)
+    elif battery > 0:
+        reading["battery_power"] = max(battery - (va - watts), 0)
+
+
 def decode(words: dict[int, int]) -> dict[str, object]:
     """Flat reading from a {address: word} map; keys with no data are left out."""
     out: dict[str, object] = {}
@@ -422,6 +450,7 @@ def decode(words: dict[int, int]) -> dict[str, object]:
         v = decode_reg(reg, words)
         if v is not None:
             out[reg.key] = v
+    real_power(out)
     if (s := words.get(STATE_ADDR)) is not None:
         out["inverter_state"] = STATES.get(s, f"unknown_{s}")
         out["inverter_state_code"] = s
