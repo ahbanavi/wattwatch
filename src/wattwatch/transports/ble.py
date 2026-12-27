@@ -24,6 +24,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from ..aio import wait_for
 from ..protocol import ble, modbus, safety
 from .link import CloudMode, LinkError
 
@@ -99,7 +100,7 @@ async def open_client(target: str, on_lost: Callable[[Any], None]) -> tuple[Any,
 
     async with bleak.BleakScanner(detection_callback=seen):
         try:
-            device, found = await asyncio.wait_for(match, SCAN_TIMEOUT)
+            device, found = await wait_for(match, SCAN_TIMEOUT)
         except TimeoutError as e:
             raise LinkError(f"{target} not seen in {SCAN_TIMEOUT:.0f} s: out of range, or another Bluetooth client "
                             "(the vendor's app?) is connected to it") from e
@@ -261,7 +262,7 @@ class BleLink:
         """One read; None when it stays unanswered. Raises LinkError when the connection is lost over it,
         NoConnection when there is none to be had."""
         try:
-            await asyncio.wait_for(self._ready.wait(), RECONNECT_WAIT)
+            await wait_for(self._ready.wait(), RECONNECT_WAIT)
         except TimeoutError as e:
             raise NoConnection(self.error or "no Bluetooth connection") from e
         if self._late:

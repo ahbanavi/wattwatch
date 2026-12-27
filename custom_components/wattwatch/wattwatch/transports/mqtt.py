@@ -16,6 +16,8 @@ import ssl
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
+from ..aio import wait_for  # not from packwatch: asyncio's own loses cancellations on Python 3.11
+
 log = logging.getLogger(__name__)
 
 CONNECT, CONNACK, PUBLISH, PUBACK, PUBREC, PUBREL, PUBCOMP = 1, 2, 3, 4, 5, 6, 7
@@ -225,13 +227,13 @@ class MqttClient:
         if self.tls:
             ctx = self.tls if isinstance(self.tls, ssl.SSLContext) else ssl.create_default_context()
         try:
-            self._reader, self._writer = await asyncio.wait_for(
+            self._reader, self._writer = await wait_for(
                 asyncio.open_connection(self.host, self.port, ssl=ctx,
                                         server_hostname=(self.server_hostname or self.host) if ctx else None),
                 self.connect_timeout)
             self._writer.write(build_connect(self.info))
             await self._writer.drain()
-            ptype, _, body = await asyncio.wait_for(read_packet(self._reader), self.connect_timeout)
+            ptype, _, body = await wait_for(read_packet(self._reader), self.connect_timeout)
         except (OSError, TimeoutError, asyncio.IncompleteReadError) as e:
             await self.close()
             raise MqttError(f"cannot connect to {self.host}:{self.port}: {e}") from e
@@ -271,7 +273,7 @@ class MqttClient:
         self._acks[pid.to_bytes(2, "big")] = fut
         await self._send(build_publish(topic, data, 1, retain, pid))
         try:
-            await asyncio.wait_for(fut, timeout)
+            await wait_for(fut, timeout)
         finally:
             self._acks.pop(pid.to_bytes(2, "big"), None)
 
@@ -282,7 +284,7 @@ class MqttClient:
         self._acks[pid.to_bytes(2, "big")] = fut
         await self._send(packet(SUBSCRIBE, 2, body))
         try:
-            await asyncio.wait_for(fut, timeout)
+            await wait_for(fut, timeout)
         finally:
             self._acks.pop(pid.to_bytes(2, "big"), None)
 

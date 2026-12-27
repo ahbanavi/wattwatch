@@ -30,6 +30,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 
+from ..aio import wait_for
 from ..protocol import stick
 from . import mqtt as m
 from .server import peer_allowed
@@ -133,7 +134,7 @@ class EdgeSession:
         try:
             while True:
                 timeout = (self.keepalive or 300) * 1.5 + 10
-                ptype, flags, body = await asyncio.wait_for(m.read_packet(self.reader), timeout)
+                ptype, flags, body = await wait_for(m.read_packet(self.reader), timeout)
                 self.last_packet = time.monotonic()
                 self.packets += 1
                 if not await self._from_stick(ptype, flags, body):
@@ -205,7 +206,7 @@ class EdgeSession:
         settings = self.edge.settings
         while not self.closing:
             try:
-                reader, writer = await asyncio.wait_for(
+                reader, writer = await wait_for(
                     asyncio.open_connection(settings.core_host, settings.core_port), 10)
             except (OSError, TimeoutError):
                 await asyncio.sleep(RETRY)
@@ -213,7 +214,7 @@ class EdgeSession:
             try:
                 writer.write(self.connect or b"")
                 await writer.drain()
-                ptype, _, body = await asyncio.wait_for(m.read_packet(reader), 15)
+                ptype, _, body = await wait_for(m.read_packet(reader), 15)
                 if ptype != m.CONNACK or body[1:2] != b"\x00":
                     log.warning("wattwatch refused stick %s (%s); trying again in %.0f s", self.client_id,
                                 body[1:2].hex() or "no answer", REFUSED_RETRY)

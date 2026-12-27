@@ -14,6 +14,8 @@ import ipaddress
 import os
 import socket
 
+from ..aio import wait_for
+
 
 def build_query(name: str, qid: int) -> bytes:
     header = qid.to_bytes(2, "big") + b"\x01\x00" + b"\x00\x01\x00\x00\x00\x00\x00\x00"
@@ -76,7 +78,7 @@ async def resolve(name: str, server: str | None = None, timeout: float = 3.0) ->
         for _ in range(2):
             transport.sendto(build_query(name, qid))
             try:
-                return parse_answer(await asyncio.wait_for(asyncio.shield(fut), timeout), qid)
+                return parse_answer(await wait_for(asyncio.shield(fut), timeout), qid)
             except TimeoutError:
                 continue
         return []

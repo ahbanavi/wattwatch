@@ -5,12 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+from types import SimpleNamespace
 
 from fakes import PREFIX, STICK_ID, FakeStick, RegisterBank, client_tls, make_cert, wait_for
 
 from wattwatch import config
 from wattwatch.core.app import App
+from wattwatch.core.bus import Bus
+from wattwatch.core.device import DeviceRunner
 from wattwatch.protocol import stick
+from wattwatch.transports import link as link_mod
 from wattwatch.transports import mqtt as m
 from wattwatch.transports.edge import Edge, EdgeSettings, at_most_once, holdable
 
@@ -147,8 +151,6 @@ async def test_a_restart_registers_the_inverter_with_the_cloud_again(tmp_path, m
 
     from fakes import INVERTER_SN, FakeBroker
 
-    from wattwatch.transports import link as link_mod
-
     monkeypatch.setattr(link_mod, "REGISTER_AGAIN_AFTER", 0.5)
     crt, key = make_cert(tmp_path)
     ctx = ssl_mod.SSLContext(ssl_mod.PROTOCOL_TLS_SERVER)
@@ -209,6 +211,59 @@ async def test_a_restart_registers_the_inverter_with_the_cloud_again(tmp_path, m
         await app.stop()
         await edge.close()
         await cloud.close()
+
+
+async def test_the_registration_is_repeated_even_if_it_or_the_cloud_comes_late(monkeypatch):
+    """On a busy machine the lookup in the stored raw messages, or the relay's connection, can take longer than
+    REGISTER_AGAIN_AFTER. The repeat then waits for them instead of leaving the inverter offline in the cloud."""
+    monkeypatch.setattr(link_mod, "REGISTER_AGAIN_AFTER", 0.02)
+    monkeypatch.setattr(link_mod, "REGISTER_AGAIN_CHECK", 0.02)
+    sent: list[dict] = []
+    ready = False
+
+    async def upstream(_suffix: str, payload: bytes) -> None:
+        sent.append(json.loads(payload))
+
+    async def publish(_suffix: str, _payload: bytes) -> None:
+        return None
+
+    link = link_mod.StickLink(STICK_ID, cloud_mode="mirror")
+    link.upstream, link.upstream_ready = upstream, lambda: ready
+    link.attach(publish)
+    link.cloud_session_started()
+    await asyncio.sleep(0.1)
+    link.saved_register = {"method": stick.METHOD_STICK_UP, "params": {"funcKey": stick.FUNC_REGISTER}}
+    await asyncio.sleep(0.1)
+    assert not sent  # known now, but the cloud is not connected yet
+    ready = True
+    await wait_for(lambda: sent)
+    await asyncio.sleep(0.1)
+    assert [msg["params"]["funcKey"] for msg in sent] == [stick.FUNC_REGISTER]  # once
+
+    link.cloud_session_started()  # a session that ends before it could be repeated leaves nothing waiting
+    ready = False
+    await asyncio.sleep(0.1)
+    link.detach()
+    await wait_for(lambda: not link._jobs)
+    assert len(sent) == 1
+
+
+async def test_polling_stops_when_the_stick_goes_at_the_same_moment():
+    """The stick's going ends the open request just as the stop cancels the poll loop: the stop must win. With
+    Python 3.11's asyncio.wait_for it was lost and stopping wattwatch hung (see aio.wait_for)."""
+    async def publish(_suffix: str, _payload: bytes) -> None:
+        return None
+
+    link = link_mod.StickLink(STICK_ID)
+    app = SimpleNamespace(bus=Bus(), status_changed=lambda _runner: None)
+    runner = DeviceRunner(app, link, "inverter", config.Poll(interval=0.1, settle_seconds=0))
+    link.attach(publish)
+    runner.start()
+    await wait_for(lambda: link._pending)  # a request no one answers
+    link.detach()
+    stopping = asyncio.create_task(runner.stop())
+    done, _ = await asyncio.wait({stopping}, timeout=2)
+    assert done
 
 
 async def test_the_stick_gets_its_acks_after_a_broker_like_delay(tmp_path):

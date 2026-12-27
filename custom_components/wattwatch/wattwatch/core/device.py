@@ -17,6 +17,7 @@ import math
 import time
 from typing import TYPE_CHECKING, Any
 
+from ..aio import wait_for
 from ..protocol import registers
 from ..transports.link import MAX_REGS_PER_READ, LinkError, StickLink
 
@@ -113,7 +114,7 @@ class DeviceRunner:
             if not self.link.attached:
                 self._wake.clear()
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._wake.wait(), 30)
+                    await wait_for(self._wake.wait(), 30)
                 continue
             since = time.monotonic() - (self.link.attached_at or 0)
             if since < self.poll.settle_seconds:
