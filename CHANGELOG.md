@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.4
+
+- The Overview page's **refresh button waits for the inverter's next reading** and says *Refreshed* only when that is on
+  the page. Before, it was done at once with the reading already shown, so *Updated … ago* went on counting as if nothing
+  had happened. While it waits it shows about how long that takes, up to the reading interval. If no reading comes, it
+  says so. Still no request goes to the inverter.
+- With a Bluetooth relay, *Updated … ago* starts at *just now* with each new reading. It counted from the moment the relay
+  began to read, which takes it about 5 seconds, so it went from 32 s straight to 5 s.
+- The edge is unchanged.
+
 ## 0.8.3
 
 - **A refresh button on the Overview page**, next to *Updated … ago*. It loads the latest reading, the status, today's

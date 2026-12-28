@@ -1698,6 +1698,7 @@ function overviewView(main) {
     } catch (e) { return e.status === 404; }
   }
   let reading = S.readings[d.id] || null, today = null, importStart = null, gridLostAt = null, timer = 0, dayTimer = 0;
+  let waiting = null; // a refresh waiting for the reading after the one from `since`: {since, due, done}
   let charts = [], chartsPV = null, lastData = null, shown = rangeBounds(), tableTimer = 0;
   const cur = () => dev() || d; // device objects are replaced on every overview refresh
 
@@ -1758,9 +1759,19 @@ function overviewView(main) {
         r ? ' Showing the last stored reading.' : null) : null].filter(Boolean));
     tickAge();
   }
+  /** When the reading on the page was complete. A relay stamps it with the start and takes some seconds to read everything,
+   * so counted from its time a new reading would never be younger than that. */
+  const readAt = () => (isNum(reading?.ts) ? reading.ts + (reading.source === 'relay' ? (cur().status?.relay?.cycle_ms || 0) / 1000 : 0) : null);
   function tickAge() {
+    if (waiting) {
+      const left = Math.ceil(waiting.due - now());
+      ageEl.className = 'age';
+      ageEl.textContent = left > 1 ? `Refreshing · new reading in about ${left} s` : 'Refreshing · new reading any moment';
+      ageEl.title = '';
+      return;
+    }
     const ts = reading?.ts;
-    const age = isNum(ts) ? now() - ts : null;
+    const age = isNum(ts) ? now() - readAt() : null;
     const stale = age != null && age > Math.max(90, readEvery(cur()) * 4);
     ageEl.className = 'age' + (stale ? ' is-stale' : '');
     ageEl.textContent = age == null ? '' : `Updated ${fmtAgo(age)}`;
@@ -1886,19 +1897,42 @@ function overviewView(main) {
       return true;
     } catch { return false; }
   }
-  /** Everything on this page again, now: each part otherwise follows its own timer (the charts and today's energy up to
-   * 5 min). It asks wattwatch, not the inverter, so it can be pressed as often as one likes. */
+  /** Waits for the inverter's next reading: true with it, false if it does not come, null if there is none to wait for
+   * (not connected, or readings more than a minute apart). */
+  function nextReading() {
+    const x = cur(), relay = x.status?.relay?.online ? x.status.relay : null;
+    const every = relay ? relay.interval : x.status?.connected ? x.poll?.interval : 0;
+    if (!reading || !every || every > 60) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const done = (got) => { clearTimeout(t); waiting = null; tickAge(); resolve(got); };
+      const t = setTimeout(done, (2 * every + 10) * 1000, false);
+      waiting = {since: reading.ts, due: readAt() + every, done};
+      tickAge();
+    });
+  }
+  /** Everything on this page again: at once with what wattwatch has, as each part otherwise follows its own timer (the
+   * charts and today's energy up to 5 min), and again with the inverter's next reading. Only then is it refreshed. No
+   * request goes to the inverter, so it can be pressed as often as one likes. */
   async function refreshAll() {
     if (refreshBtn.classList.contains('is-busy')) return;
     refreshBtn.classList.add('is-busy');
     refreshBtn.setAttribute('aria-busy', 'true');
     if (S.live === 'offline') connectStream(); // rather than wait for its next try
     const done = await Promise.all([loadLatest(), loadHistory(), loadEvents(), loadToday(), loadSetpoints()]);
+    const got = done.includes(false) || !banner.isConnected ? null : await nextReading();
+    if (got && banner.isConnected) {
+      await new Promise((r) => setTimeout(r, 500)); // a reading is on the page a moment before it is in the database
+      done.push(...await Promise.all([loadHistory(), loadEvents(), loadToday()]));
+    }
     refreshBtn.classList.remove('is-busy');
     refreshBtn.removeAttribute('aria-busy');
     if (!banner.isConnected) return; // another page by now
     if (done.includes(false)) toast('Could not refresh everything. Is wattwatch running?', 'error');
-    else toast(`Refreshed.${isNum(reading?.ts) ? ` The inverter was last read ${fmtAgo(now() - reading.ts)}.` : ''}`, 'ok', 3000);
+    else if (got) toast('Refreshed with a new reading from the inverter.', 'ok', 3000);
+    else {
+      const last = isNum(reading?.ts) ? ` The inverter was last read ${fmtAgo(now() - readAt())}.` : '';
+      toast(got === false ? `No new reading came in.${last}` : `Page reloaded.${last}`, got === false ? 'warn' : 'info');
+    }
   }
 
   render();
@@ -1911,7 +1945,12 @@ function overviewView(main) {
   }).catch(() => {});
 
   return {
-    reading(r) { if (r.device_id === d.id) { reading = r; render(); } },
+    reading(r) {
+      if (r.device_id !== d.id) return;
+      reading = r;
+      if (waiting && r.ts > waiting.since) waiting.done(true);
+      render();
+    },
     status(dev2) { if (dev2 === d.id) renderBanner(); },
     devices: renderBanner,
     event(e) {
@@ -1923,7 +1962,7 @@ function overviewView(main) {
       renderBanner();
     },
     tick: tickAge,
-    destroy() { clearTimeout(timer); clearTimeout(dayTimer); clearTimeout(tableTimer); },
+    destroy() { clearTimeout(timer); clearTimeout(dayTimer); clearTimeout(tableTimer); waiting?.done(null); },
   };
 }
 
