@@ -98,3 +98,7 @@ load's apparent power (0x005C, VA). wattwatch puts the load's watts (0x005B) in 
 feeds the load (`registers.real_power`; checked on the unit above, without PV: 4287 readings in 10 days). A reading
 where they do not add up to the VA, or with PV power, stays as it is. What the inverter itself uses is in neither:
 about 15 W on grid, 50 W on battery there. The raw view shows the registers as they came.
+
+Grid import this month and this year (0x01C1, 0x01C3) go back to 0 when the inverter is switched off and on; the
+lifetime total (0x01C5) and the output counters do not. Seen at every power cycle of the unit above. The dashboard's
+month figure works from the total; the two values themselves are passed on as the inverter reports them.

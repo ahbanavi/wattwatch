@@ -1686,7 +1686,7 @@ function overviewView(main) {
   api(`/devices/${id}/config?limit=1`, {quiet: true}).then((c) => {
     remember({...(c?.latest?.data || {}), bms_full_capacity: c?.bms_full_capacity});
   }).catch(() => {});
-  let reading = S.readings[d.id] || null, today = null, gridLostAt = null, ageEl = null, timer = 0, dayTimer = 0;
+  let reading = S.readings[d.id] || null, today = null, importStart = null, gridLostAt = null, ageEl = null, timer = 0, dayTimer = 0;
   let charts = [], chartsPV = null, lastData = null, shown = rangeBounds(), tableTimer = 0;
   const cur = () => dev() || d; // device objects are replaced on every overview refresh
 
@@ -1758,12 +1758,18 @@ function overviewView(main) {
     ageEl.textContent = age == null ? '' : `Updated ${fmtAgo(age)}`;
     ageEl.title = isNum(ts) ? `${fmtTime(ts)} · ${{poll: 'wattwatch read', upload: 'the stick\'s upload', cloud: 'answer to the cloud', relay: 'Bluetooth relay'}[reading.source] || reading.source}` : '';
   }
+  /** Grid import this month. Switching the inverter off and on sets its own month counter back to 0 but not its
+   * lifetime total, so what the total gained since the month's first reading counts where that is more. */
+  function monthImport(r) {
+    const month = r.grid_import_month, total = r.grid_import_total;
+    return isNum(month) && isNum(total) && isNum(importStart) ? Math.max(month, total - importStart) : month;
+  }
   function renderToday() {
-    const r = reading || {}, pv = hasPV(r);
+    const r = reading || {}, pv = hasPV(r), imported = monthImport(r);
     const row = (color, name, value, sub) => h('div', {class: 'today-row'}, h('i', {class: 'swatch', style: `background:var(--${color})`}), h('span', null, name), h('b', null, value),
       sub ? h('span', {class: 'muted'}, sub) : null);
     const rows = [
-      row('c-grid', 'Grid import', fmtKwh(r.grid_import_today), isNum(r.grid_import_month) ? `${fmtKwh(r.grid_import_month)} this month` : null),
+      row('c-grid', 'Grid import', fmtKwh(r.grid_import_today), isNum(imported) ? `${fmtKwh(imported)} this month` : null),
       row('c-load', 'Load', fmtKwh(r.output_energy_today), isNum(r.output_energy_month) ? `${fmtKwh(r.output_energy_month)} this month` : null),
     ];
     if (pv) rows.push(row('c-pv', 'Solar', fmtKwh(r.pv_energy_today_all), isNum(r.pv_energy_month_all) ? `${fmtKwh(r.pv_energy_month_all)} this month` : null));
@@ -1851,8 +1857,11 @@ function overviewView(main) {
   async function loadToday() {
     clearTimeout(dayTimer);
     try {
-      const rows = await api(`/devices/${id}/daily?days=1`, {quiet: true});
+      const t = new Date(now() * 1000), month = new Date(t.getFullYear(), t.getMonth(), 1).getTime() / 1000;
+      const [rows, first] = await Promise.all([api(`/devices/${id}/daily?days=1`, {quiet: true}),
+        api(`/devices/${id}/samples?from=${month}&limit=20`, {quiet: true})]);
       today = rows.find((x) => x.day === localDay(now())) || null;
+      importStart = first.find((x) => isNum(x.grid_import_total))?.grid_import_total ?? null;
       renderToday();
     } catch { /* storage off */ }
     dayTimer = setTimeout(loadToday, 300000);
