@@ -37,7 +37,7 @@ Status example:
 
 `connected` is true while the stick or a Bluetooth relay is connected. `relay` is `null` without `[relay]`, else
 its health: `online`, `inverter` (linked over Bluetooth), `seen_age`, `ble_rssi`, `wifi_rssi`, `queued`, `lost`,
-`missed`, `readings`, `late`, `uptime`, `fw`, ...
+`missed`, `readings`, `late`, `uptime`, `fw`, `on_request` (it can be asked for a reading), ...
 
 ## HTTP
 
@@ -67,10 +67,11 @@ did not come through a reverse proxy. Nothing in this API can change the inverte
 | GET | `/api/v1/devices/{id}/config` | The inverter's settings: latest and history (one entry per change), and `bms_full_capacity`, the last full capacity (Ah) the inverter reported for the battery, however old |
 | GET | `/api/v1/devices/{id}/cloud` | Cloud relay: mode, config mode, state, error, host, counters |
 | GET | `/api/v1/devices/{id}/raw` | Every register word seen (address, value, source, age, the reading key it feeds) and the stored raw messages between the stick, wattwatch and the cloud (`frames`, `kinds`, `direction`, `from`, `to`) |
-| POST ✎ | `/api/v1/devices/{id}/read` | `{"what": "live" \| "counters" \| "settings" \| "all"}`: read now (reads only); 409 while the stick is not connected |
+| POST ✎ | `/api/v1/devices/{id}/read` | `{"what": "live" \| "counters" \| "settings" \| "all"}`: read now (reads only), answered with the new reading. Through the Bluetooth relay if it can be asked, which needs no token; else through the stick, 409 while that is not connected. With `"via": "relay"` never through the stick |
 | PUT ✎ | `/api/v1/sinks/{name}` | `{"enabled": true \| false}`: switch an output (`mqtt`, `influxdb`) on or off; remembered |
 | PUT ✎ | `/api/v1/devices/{id}/cloud` | `{"mode": "off" \| "readonly" \| "mirror"}`: changes wattwatch's relay, never the inverter. 409 while the stick is not connected |
 | POST | `/api/v1/relay` | A Bluetooth relay's readings; only with `relay.token`. Format: [relay.md](relay.md#the-protocol) |
+| GET | `/api/v1/relay/wait` | The relay's open request, answered when a reading is wanted; only with `relay.token`. See [relay.md](relay.md#a-reading-on-request) |
 | GET | `/api/v1/relay/firmware` | The relay's firmware (`relay.firmware`); only with `relay.token` |
 | GET | `/api/v1/export` | Download: `format=csv\|jsonl\|json\|influx`, `table=samples\|events\|daily\|settings`, `device`, range, `utc=1` |
 | GET | `/api/v1/stream` | Server-Sent Events: `reading`, `status`, `event`; `device=` filters, `topics=` selects. The latest reading of each inverter comes first |

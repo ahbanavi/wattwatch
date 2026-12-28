@@ -1317,6 +1317,8 @@ function hasPV(r) {
 }
 
 /** Read over Bluetooth, not through the stick's own connection: no cloud relay, no uploads. */
+/** Seconds until a relay asked for a reading now has it here: it starts one at least 10 s after the one before. */
+const relaySeconds = (relay, r) => Math.max(0, 10 - (r?.source === 'relay' ? now() - r.ts : 10)) + (relay.cycle_ms || 5000) / 1000;
 const isBle = (d) => d?.status?.transport === 'ble';
 /** Seconds between readings: the Bluetooth relay's when there is one, else wattwatch's own reads. */
 const readEvery = (d) => d?.status?.relay?.interval || d?.poll?.interval || 30;
@@ -1897,12 +1899,23 @@ function overviewView(main) {
       return true;
     } catch { return false; }
   }
-  /** Waits for the inverter's next reading: true with it, false if it does not come, null if there is none to wait for
-   * (not connected, or readings more than a minute apart). */
-  function nextReading() {
+  /** A new reading from the inverter: at once from a Bluetooth relay that can be asked, else the next one it gets anyway;
+   * never a request to the stick. True with it, false if it does not come, null if there is none to wait for (not
+   * connected, or readings more than a minute apart). */
+  async function nextReading() {
     const x = cur(), relay = x.status?.relay?.online ? x.status.relay : null;
+    if (relay?.on_request) {
+      waiting = {since: Infinity, due: now() + relaySeconds(relay, reading), done() {}};
+      tickAge();
+      try {
+        await api(`/devices/${id}/read`, {method: 'POST', body: {what: 'live', via: 'relay'}, quiet: true});
+        return true;
+      } catch (e) {
+        if (e.status !== 409) return false;
+      } finally { waiting = null; tickAge(); }
+    }
     const every = relay ? relay.interval : x.status?.connected ? x.poll?.interval : 0;
-    if (!reading || !every || every > 60) return Promise.resolve(null);
+    if (!reading || !every || every > 60 || !banner.isConnected) return null;
     return new Promise((resolve) => {
       const done = (got) => { clearTimeout(t); waiting = null; tickAge(); resolve(got); };
       const t = setTimeout(done, (2 * every + 10) * 1000, false);
@@ -1911,8 +1924,7 @@ function overviewView(main) {
     });
   }
   /** Everything on this page again: at once with what wattwatch has, as each part otherwise follows its own timer (the
-   * charts and today's energy up to 5 min), and again with the inverter's next reading. Only then is it refreshed. No
-   * request goes to the inverter, so it can be pressed as often as one likes. */
+   * charts and today's energy up to 5 min), and again with a new reading. Only then is it refreshed. */
   async function refreshAll() {
     if (refreshBtn.classList.contains('is-busy')) return;
     refreshBtn.classList.add('is-busy');
@@ -2222,7 +2234,7 @@ function relayTable(y) {
   return kvTable([['Reporting', [yes(y.online, 'yes', 'no'), ` · last heard ${fmtAgo(y.seen_age)}`]],
     ['Inverter\'s Bluetooth', [yes(y.inverter, 'linked', 'not linked'), y.ble_name ? ` · ${y.ble_name}` : '']],
     ['Bluetooth signal', signalWords(y.ble_rssi)], ['Wi-Fi signal', signalWords(y.wifi_rssi)],
-    ['Reads', `everything every ${fmt(y.interval, 0)} s${isNum(y.cycle_ms) ? `, in ${fmt(y.cycle_ms / 1000, 1)} s` : ''}`],
+    ['Reads', `everything every ${fmt(y.interval, 0)} s${isNum(y.cycle_ms) ? `, in ${fmt(y.cycle_ms / 1000, 1)} s` : ''}${y.on_request ? ', and when asked' : ''}`],
     ['Readings', `${fmt(y.readings, 0)}${y.late ? ` · ${fmt(y.late, 0)} delivered late` : ''}`],
     ['Waiting in its flash', fmt(y.queued, 0)],
     ['Lost, queue full', y.lost ? h('b', {class: 'warn-text'}, fmt(y.lost, 0)) : fmt(y.lost, 0)],
@@ -2237,18 +2249,20 @@ function inverterView(main) {
   const id = enc(d.id);
   const identity = h('div'), stick = h('div'), relay = h('div'), settings = h('div'), history = h('div'), all = h('div');
   const ble = isBle(d), cloud = ble ? null : cloudCard(d);
-  const readResult = h('div', {class: 'read-result'});
+  const readResult = h('div', {class: 'read-result'}), readSub = h('span');
+  const askable = () => { const y = (dev() || d).status?.relay; return y?.on_request ? y : null; };
   const READS = [['live', 'Live values'], ['counters', 'Energy counters'], ['settings', 'Settings'], ['all', 'Everything']];
   const readButtons = READS.map(([what, text]) => h('button', {type: 'button', class: 'btn', 'data-what': what, onclick: () => readNow(what)}, text));
   async function readNow(what) {
     for (const b of readButtons) b.disabled = true;
     const btn = readButtons.find((b) => b.dataset.what === what);
     btn.classList.add('is-busy');
-    readResult.replaceChildren(h('p', {class: 'muted', role: 'status'}, 'Reading… this can take a few seconds.'));
+    readResult.replaceChildren(h('p', {class: 'muted', role: 'status'},
+      askable() ? `Reading… this takes about ${fmt(relaySeconds(askable(), S.readings[d.id]), 0)} seconds.` : 'Reading… this can take a few seconds.'));
     try {
       const x = await api(`/devices/${id}/read`, {method: 'POST', body: {what}});
       if (x.reading) S.readings[d.id] = {device_id: d.id, ...x.reading};
-      readResult.replaceChildren(h('p', {class: 'ok-text', role: 'status'}, `Read at ${fmtTime(now(), 'timeS')}`));
+      readResult.replaceChildren(h('p', {class: 'ok-text', role: 'status'}, `Read at ${fmtTime(now(), 'timeS')}${isBle(d) ? '' : x.reading?.source === 'relay' ? ' by the Bluetooth relay' : ' through the Wi-Fi stick'}`));
       draw();
     } catch (e) {
       readResult.replaceChildren(h('p', {class: 'crit-text', role: 'alert'}, e.message));
@@ -2261,7 +2275,7 @@ function inverterView(main) {
     ...(cloud ? [cloud.el] : []),
     h('div', {class: 'two-col'}, card({title: 'Identity'}, identity), card({title: ble ? 'Bluetooth' : 'Wi-Fi stick'}, stick)),
     ...(d.status?.relay ? [card({title: 'Bluetooth relay', sub: 'A board near the inverter that reads it over Bluetooth and holds its readings while wattwatch or the network is away.'}, relay)] : []),
-    card({title: 'Read now', sub: 'Ask the inverter for fresh values now. Reads only: wattwatch never writes to the inverter.'}, h('div', {class: 'btn-row'}, readButtons), readResult),
+    card({title: 'Read now', sub: readSub}, h('div', {class: 'btn-row'}, readButtons), readResult),
     h('div', {class: 'two-col'},
       card({title: 'Settings', sub: `wattwatch only reads these (every ${settingsMinutes(d)} minutes); change them in the WattSeek app.`}, settings),
       card({title: 'Settings history', sub: 'A new entry is stored only when something changed.'}, history)),
@@ -2282,6 +2296,7 @@ function inverterView(main) {
       ['Requests', `${fmt(st.requests, 0)}${st.request_errors ? ` · ${fmt(st.request_errors, 0)} without answer` : ''}`],
       ble ? ['Connections made', fmt(st.connects, 0)] : ['Answers kept local', fmt(st.kept_local, 0)]]));
     if (st.relay) relay.replaceChildren(relayTable(st.relay));
+    readSub.textContent = `Ask the inverter for fresh values now${isBle(d) ? '' : askable() ? ', through the Bluetooth relay' : ', through its Wi-Fi stick. Not too often: many reads make some sticks freeze'}. Reads only: wattwatch never writes to the inverter.`;
     const rawSettings = Object.entries(r?.settings_raw || {});
     const order = settingKeys();
     settings.replaceChildren(...(r && order.some((k) => r[k] != null) ? [kvTable(order.map((k) => [settingName(k), settingValue(k, r[k])])),

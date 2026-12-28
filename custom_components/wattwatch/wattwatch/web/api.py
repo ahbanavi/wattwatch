@@ -16,7 +16,7 @@ from ..storage import export as ex
 from ..storage.schema import HISTORY_FIELDS
 from ..transports.link import CloudMode
 from ..transports.relay import RelayError
-from .server import HttpError, Request, Response, Router, json_response
+from .server import TOKEN_REQUIRED, TOKEN_UNSET, HttpError, Request, Response, Router, json_response
 
 if TYPE_CHECKING:
     from ..core.app import App
@@ -182,13 +182,29 @@ def register(r: Router, app: App) -> None:
         return json_response({"device": d, "words": words, "frames": frames})
 
     async def read_now(req: Request) -> Response:
-        """Read now (reads only): {"what": "live" | "counters" | "settings" | "all"}."""
+        """Read now (reads only): {"what": "live" | "counters" | "settings" | "all", "via": "relay"}. Through the
+        Bluetooth relay if there is one that can be asked: it takes at most one reading every 10 s, however often it is
+        asked, so that needs no token. Else through the stick, unless `via` says relay; that needs the token, as too
+        many reads make some sticks freeze."""
         d = device_id(req)
+        what, via = req.json().get("what", "live"), req.json().get("via")
         tiers = {"live": ["fast"], "counters": ["fast", "medium"], "settings": ["slow"],
-                 "all": ["fast", "medium", "slow"]}.get(req.json().get("what", "live"))
+                 "all": ["fast", "medium", "slow"]}.get(what)
         if tiers is None:
             raise HttpError(400, 'what: "live", "counters", "settings" or "all"')
         runner = app.runners.get(d)
+        relay = app.relay if d == app.cfg.relay_device else None
+        if runner and relay and relay.describe()["on_request"]:
+            more = {"settings": ["settings"], "all": ["settings", "identity"]}.get(what, [])
+            try:
+                await relay.read_now(["live", *more])  # the live values have the energy counters, too
+            except TimeoutError as e:
+                raise HttpError(503, "the Bluetooth relay sent no reading in time") from e
+            return json_response({"device": d, "reading": runner.reading})
+        if via == "relay":
+            raise HttpError(409, "no Bluetooth relay that can be asked for a reading")
+        if not app.web.authorized(req, change=True):
+            raise HttpError(401, TOKEN_REQUIRED if app.cfg.web.token else TOKEN_UNSET)
         if runner is None or not runner.link.attached:
             raise HttpError(409, "the inverter is not connected")
         try:
@@ -205,6 +221,9 @@ def register(r: Router, app: App) -> None:
             return json_response(await app.relay.post(req.json()))
         except RelayError as e:
             raise HttpError(400, str(e)) from e
+
+    async def relay_wait(req: Request) -> Response:
+        return json_response(await app.relay.wait())
 
     async def relay_firmware(req: Request) -> Response:
         image = await asyncio.to_thread(app.relay.firmware_image)
@@ -317,7 +336,8 @@ def register(r: Router, app: App) -> None:
     r.add("GET", "/api/v1/devices/{id}/cloud", cloud_get)
     r.add("GET", "/api/v1/devices/{id}/raw", raw)
     r.add("PUT", "/api/v1/devices/{id}/cloud", cloud_put, "change")
-    r.add("POST", "/api/v1/devices/{id}/read", read_now, "change")
+    r.add("POST", "/api/v1/devices/{id}/read", read_now)  # asks for the token itself, if it needs one
     r.add("PUT", "/api/v1/sinks/{name}", sink_put, "change")
     r.add("POST", "/api/v1/relay", relay_post, "relay")
+    r.add("GET", "/api/v1/relay/wait", relay_wait, "relay")
     r.add("GET", "/api/v1/relay/firmware", relay_firmware, "relay")

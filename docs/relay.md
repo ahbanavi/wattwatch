@@ -58,6 +58,17 @@ That is about 20 reads a minute, next to the stick's own 170. The firmware refus
 second: too many reads have made an inverter reset ([stick.md](stick.md#never-change-the-sticks-read-list)). A block
 the inverter does not answer is tried less and less often, one it refuses only every 20th reading.
 
+## A reading on request
+
+The Overview page's refresh button and *Read now* on the Inverter page ask the relay for a reading, which is there about
+6 seconds later. *Settings* and *Everything* add those blocks to the live values. This needs firmware that can be asked
+([ahbanavi/wattwatch-relay](https://github.com/ahbanavi/wattwatch-relay) 1.0.1-scale.4 or later); the relay's card says
+"and when asked". Without it the refresh button waits for the next reading and *Read now* goes through the stick.
+
+The relay keeps a request open for this, so it takes no commands from the network. When it reads is up to its firmware:
+10 s after the start of the reading before at the earliest, and never more than one read a second, however often it is
+asked. The readings on its own schedule go on.
+
 ## Nothing gets lost
 
 - The relay writes each reading to flash before it sends it, and deletes it only once wattwatch has answered.
@@ -103,6 +114,10 @@ The answer, once everything is stored:
 `seq` is the last reading stored: the relay may forget everything up to it. `plan`, `interval` and `reads` (`[first
 register, count, with every n-th reading]`) are there only when the relay follows another plan, `firmware` only when
 there is another version at `GET /api/v1/relay/firmware`. Anything but a 200 means: keep the readings, try again.
+
+`GET /api/v1/relay/wait`, with the same token, is held for up to 50 s and answered `{"read": 0}`, or at once when someone
+wants a reading: `{"read": 10}` asks for one with every block that the plan reads at least every 10th time (1: only the
+live values). The relay sends the next request right after the answer.
 
 The Bluetooth side (service `00FF`, Modbus reads in AES frames) is described in
 [wattseek-ble's PROTOCOL.md](https://github.com/dimagord/wattseek-ble/blob/main/PROTOCOL.md).

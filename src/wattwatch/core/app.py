@@ -393,6 +393,8 @@ class App:
             await runner.stop()
             if isinstance(runner.link, BleLink):
                 await runner.link.close()
+        if self.relay:
+            self.relay.release()
         if self.web:
             await self.web.stop()
         for sink in self.sinks.values():

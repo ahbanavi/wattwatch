@@ -35,6 +35,8 @@ REASONS = {200: "OK", 204: "No Content", 304: "Not Modified", 400: "Bad Request"
            403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict", 413: "Payload Too Large",
            500: "Internal Server Error", 503: "Service Unavailable"}
 
+TOKEN_REQUIRED, TOKEN_UNSET = "token required", "set web.token to allow changes"
+
 
 class HttpError(Exception):
     def __init__(self, status: int, message: str) -> None:
@@ -203,8 +205,7 @@ class WebServer:
                 if not self.app.relay.authorized(req.token):
                     raise HttpError(401, "relay token required")
             elif not self.authorized(req, access == "change"):
-                raise HttpError(401, "token required" if self.app.cfg.web.token else
-                                "set web.token to allow changes")
+                raise HttpError(401, TOKEN_REQUIRED if self.app.cfg.web.token else TOKEN_UNSET)
             req.params = params
             return await handler(req)
         return self._static(req)

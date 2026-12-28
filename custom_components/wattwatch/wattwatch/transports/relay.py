@@ -10,6 +10,9 @@ Nothing is lost while wattwatch or the network is down. The relay keeps every re
 is answered, and post() answers only once the readings are in the database. A reading carries its age instead of
 a time, so the relay needs no clock, and a sequence number, so one that is posted twice (its answer got lost) is
 stored once.
+
+Between its readings a relay keeps one request open (wait()), which is answered when someone wants a reading now
+(read_now()). When it takes that one is up to the relay: never sooner than 10 s after the one before.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..aio import wait_for
 from ..protocol import modbus, registers, safety
 
 if TYPE_CHECKING:
@@ -40,6 +44,9 @@ MAX_AGE = 90 * 86400.0
 IDENTITY_EVERY = 3600.0  # serial number and versions
 OFFLINE_AFTER = 90.0  # seconds without a post, at least (three missed readings at longer intervals)
 MAX_READINGS = 64  # per post
+WAIT = 50.0  # seconds an open request is held; a reverse proxy gives up after 60
+WAIT_PAUSE = 15.0  # without an open request for this long a relay cannot be asked (it pauses up to 10 s between two)
+READ_TIMEOUT = 45.0  # for a reading that was asked for
 
 # An ESP32 application image: esp_app_desc_t follows the 24-byte image header and the first segment's 8-byte one.
 _DESC = struct.Struct("<I4x8x32s32s")
@@ -124,6 +131,10 @@ class RelayReceiver:
         self.current: str | None = None  # the relay that posted last
         self._lock = asyncio.Lock()
         self._firmware: tuple[float, str] | None = None  # (file's mtime, version)
+        self._waiter: asyncio.Future[int] | None = None  # the relay's open request
+        self._waited: float | None = None  # when the last one ended (monotonic)
+        self._asked = 0  # what was asked for and the relay was not told yet, see read_now
+        self._wanted: list[tuple[list[str], asyncio.Future[None]]] = []  # who waits for a reading, and of which tiers
 
     def authorized(self, token: str) -> bool:
         return bool(self.cfg.token) and hmac.compare_digest(token.encode(), self.cfg.token.encode())
@@ -164,6 +175,9 @@ class RelayReceiver:
                     await self.app.db.set_kv(f"relay:{info['id']}", {"seq": fresh[-1].seq})
                 st.last_seq = fresh[-1].seq
                 st.readings += len(fresh)
+                for r in fresh:
+                    if r.age <= LIVE_AGE:
+                        self._arrived(r.words)
             is_ = self.describe()
             if (was["online"], was["inverter"]) != (is_["online"], is_["inverter"]):
                 self.app.status_changed(runner)
@@ -173,6 +187,57 @@ class RelayReceiver:
         if (version := await asyncio.to_thread(self.firmware)) and version != info.get("fw"):
             answer["firmware"] = version
         return answer
+
+    # ----- a reading now -----
+
+    async def wait(self) -> dict[str, int]:
+        """The relay's open request. `read` in the answer: take a reading now, with every block the plan reads at least
+        every `read`-th time (1: the live values); 0 after WAIT seconds without a wish."""
+        self.release()  # an older one: its connection is gone
+        waiter = self._waiter = asyncio.get_running_loop().create_future()
+        if self._asked:
+            waiter.set_result(self._asked)
+        try:
+            read = await wait_for(waiter, WAIT)
+        except TimeoutError:
+            read = 0
+        finally:
+            if self._waiter is waiter:
+                self._waiter, self._waited = None, time.monotonic()
+        if read:
+            self._asked = 0
+        return {"read": read}
+
+    def release(self) -> None:
+        if self._waiter and not self._waiter.done():
+            self._waiter.set_result(0)
+
+    @property
+    def on_request(self) -> bool:
+        """The relay can be asked for a reading (older firmware cannot)."""
+        return self._waiter is not None or (self._waited is not None and time.monotonic() - self._waited < WAIT_PAUSE)
+
+    async def read_now(self, tiers: list[str]) -> None:
+        """Have the relay take a reading with these groups of RELAY_PLAN, and return once it is stored. TimeoutError if
+        none comes. Wishes that arrive together get one reading."""
+        every = {(start, count): n for start, count, n in self.plan}
+        self._asked = max(self._asked, *(every[span] for t in tiers for span in registers.RELAY_PLAN[t]))
+        if self._waiter and not self._waiter.done():
+            self._waiter.set_result(self._asked)
+        wanted = (tiers, asyncio.get_running_loop().create_future())
+        self._wanted.append(wanted)
+        try:
+            await wait_for(wanted[1], READ_TIMEOUT)
+        finally:
+            self._wanted.remove(wanted)
+            if not self._wanted:
+                self._asked = 0  # a wish the relay was not told yet: nobody waits for it any more
+
+    def _arrived(self, words: dict[int, int]) -> None:
+        # One block of a group is enough: the inverter may refuse another one, which the relay then leaves out.
+        for tiers, done in self._wanted:
+            if not done.done() and all(any(start in words for start, _ in registers.RELAY_PLAN[t]) for t in tiers):
+                done.set_result(None)
 
     # ----- firmware updates -----
 
@@ -202,12 +267,13 @@ class RelayReceiver:
         """The relay's part of a device's status."""
         st = self.relays.get(self.current or "")
         if st is None or st.seen is None:
-            return {"id": None, "online": False, "inverter": False}
+            return {"id": None, "online": False, "inverter": False, "on_request": False}
         age = time.monotonic() - st.seen
         online = age < max(3 * self.cfg.interval, OFFLINE_AFTER)
         info = st.info
         return {
             "id": self.current, "online": online, "inverter": online and bool(info.get("ble")),
+            "on_request": online and bool(info.get("ble")) and self.on_request,
             "seen_age": round(age, 1), "interval": self.cfg.interval, "readings": st.readings, "late": st.late,
             "repeated": st.repeated,
             **{k: info.get(k) for k in ("fw", "uptime", "reset", "heap", "wifi_rssi", "ble", "ble_rssi", "ble_links",

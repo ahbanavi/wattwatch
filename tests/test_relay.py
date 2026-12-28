@@ -195,6 +195,84 @@ async def test_link_events(app):
                       "Bluetooth relay not reporting", "Bluetooth relay back"]
 
 
+async def ask(app, body: dict, token=None):
+    path = "/api/v1/devices/inverter/read"
+    status, _, answer = await asyncio.to_thread(call, app, path, "POST", json.dumps(body), token)
+    return status, json.loads(answer)
+
+
+async def relay_wait(app, token=TOKEN):
+    status, _, body = await asyncio.to_thread(call, app, "/api/v1/relay/wait", "GET", None, token)
+    return status, json.loads(body)
+
+
+EVERYTHING = [span for spans in registers.RELAY_PLAN.values() for span in spans]
+
+
+async def test_a_reading_on_request(app):
+    """The relay's open request is answered when someone asks; who asked gets the answer once the reading is stored."""
+    assert (await relay_wait(app, "web-token"))[0] == 401
+    await post(app, message(reading(1, values=words(x0084=97))))
+    assert not app.relay.describe()["on_request"]
+    seq = 1
+    for what, depth, spans in (("live", 1, EVERYTHING[:10]), ("counters", 1, EVERYTHING[:10]),
+                               ("settings", 10, EVERYTHING[:12]), ("all", 120, EVERYTHING)):
+        waiting = asyncio.create_task(relay_wait(app))
+        await wait_for(lambda: app.relay._waiter is not None)
+        assert app.relay.describe()["on_request"]
+        asked = [asyncio.create_task(ask(app, {"what": what, "via": "relay"})) for _ in range(2)]  # no token
+        assert await waiting == (200, {"read": depth})
+        if depth > 1:  # one on schedule that comes in between has only the live values
+            seq += 1
+            await post(app, message(reading(seq)))
+            assert not any(t.done() for t in asked)
+        seq += 1
+        await post(app, message(reading(seq, values=words(x0084=90 + seq), spans=spans)))
+        for t in asked:
+            status, answer = await t
+            assert status == 200 and answer["reading"]["battery_soc"] == 90 + seq
+    assert app.relay._wanted == []
+
+
+async def test_a_wish_between_two_open_requests_is_kept(app, monkeypatch):
+    monkeypatch.setattr(relay, "WAIT", 0.05)
+    await post(app, message(reading(1)))
+    assert (await relay_wait(app))[1] == {"read": 0}
+    asked = asyncio.create_task(ask(app, {"what": "live"}))
+    await wait_for(lambda: app.relay._asked == 1)
+    assert (await relay_wait(app))[1] == {"read": 1}
+    assert (await relay_wait(app))[1] == {"read": 0}  # told once
+    await post(app, message(reading(2)))
+    assert (await asked)[0] == 200
+
+
+async def test_a_relay_that_cannot_be_asked(app, monkeypatch):
+    monkeypatch.setattr(relay, "WAIT", 0.05)
+    monkeypatch.setattr(relay, "READ_TIMEOUT", 0.05)
+    await post(app, message(reading(1)))
+    assert (await ask(app, {"via": "relay"}))[0] == 409  # firmware without it: never through the stick instead
+    assert (await ask(app, {}))[0] == 401  # through the stick: a change
+    assert (await ask(app, {}, "web-token"))[0] == 409  # which is not connected
+    await relay_wait(app)
+    assert (await ask(app, {"via": "relay"}))[0] == 503  # it does not deliver
+    assert (await ask(app, {"what": "x"}))[0] == 400
+    await post(app, message(ble=False))
+    assert (await ask(app, {"via": "relay"}))[0] == 409  # no link to the inverter
+    app.relay._waited -= 1000
+    await post(app, message())
+    assert not app.relay.describe()["on_request"]
+
+
+async def test_an_open_request_does_not_hold_up_the_stop(tmp_path):
+    app = App(make_cfg(tmp_path))
+    await app.start()
+    waiting = asyncio.create_task(relay_wait(app))
+    await wait_for(lambda: app.relay._waiter is not None)
+    started = time.monotonic()
+    await app.stop()
+    assert time.monotonic() - started < 1.5 and (await waiting)[1] == {"read": 0}
+
+
 def image(version: str, project: str = relay.FIRMWARE_PROJECT) -> bytes:
     head = b"\xe9" + bytes(31)
     return head + struct.pack("<I4x8x32s32s", 0xABCD5432, version.encode(), project.encode()) + bytes(1000)

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.0
+
+- **A Bluetooth relay takes a reading when you ask for one.** The Overview page's refresh button gets a new reading in
+  about 6 seconds instead of waiting for the next one, and *Read now* on the Inverter page goes through the relay, not
+  through the Wi-Fi stick, which some reads too many can freeze. The relay needs firmware that can be asked
+  ([1.0.1-scale.4](https://github.com/ahbanavi/wattwatch-relay) or later); with an older one everything works as before.
+- The relay keeps a request open that wattwatch answers when someone asks (`GET /api/v1/relay/wait`), so it still takes
+  no commands from the network. It starts a reading at most every 10 s and never reads more than once a second, however
+  often it is asked.
+- `POST /api/v1/devices/{id}/read` uses the relay when it can, and then needs no token; with `"via": "relay"` it never
+  uses the stick. `relay.on_request` in the status says whether the relay can be asked.
+- The edge is unchanged.
+
 ## 0.8.4
 
 - The Overview page's **refresh button waits for the inverter's next reading** and says *Refreshed* only when that is on
