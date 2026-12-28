@@ -195,6 +195,7 @@ input[type="text"], input[type="password"], input[type="date"] {
 .btn-quiet { border-color: transparent; color: var(--text-2); }
 .btn.is-busy::after { content: ""; width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
 .btn.is-disabled { opacity: .5; pointer-events: none; }
+.icon-btn.is-busy svg { animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .btn-row { display: flex; flex-wrap: wrap; gap: 8px; }
 
@@ -293,6 +294,8 @@ details.more > summary { font-size: 13px; }
 .flow-charge .banner-flow { color: var(--charge); }
 .flow-discharge .banner-flow { color: var(--discharge); }
 .flow-idle .banner-flow { color: var(--text-2); }
+.banner-side { display: flex; align-items: center; gap: 12px; }
+.banner-side .icon-btn { flex: none; }
 .age { font-size: 12.5px; font-weight: 450; color: var(--text-3); }
 .age.is-stale { color: var(--warn); font-weight: 600; }
 .banner-error { margin: 0; padding: 8px 12px; border-radius: 9px; background: var(--crit-soft); color: var(--crit); font-size: 13px; }
@@ -553,7 +556,7 @@ b.up { color: var(--crit); }
   .brand span:last-child { font-size: 15px; }
 }
 @media print {
-  .topbar, .toasts, .btn, .seg, .history-bar .icon-btn { display: none !important; }
+  .topbar, .toasts, .btn, .seg, .history-bar .icon-btn, .banner .icon-btn { display: none !important; }
   body { background: #fff; }
   .card, .tile { box-shadow: none; break-inside: avoid; }
 }
