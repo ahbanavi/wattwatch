@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.2
+
+- The dashboard's **grid import this month** stays right after the inverter was switched off and on. That sets the
+  inverter's own month and year counters back to 0, so the figure could end up below the load's. It now follows the
+  lifetime total since the month's first reading where that is more. The two values in Home Assistant, MQTT and the API
+  are still the inverter's own; see [docs/home-assistant.md](docs/home-assistant.md#energy-dashboard) for a month
+  figure there.
+- The edge is unchanged.
+
 ## 0.8.1
 
 - **Grid power, and battery power during an outage, are watts now.** The inverter makes the two add up to the load's

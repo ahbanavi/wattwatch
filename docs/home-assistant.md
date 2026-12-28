@@ -58,7 +58,10 @@ Home Assistant's MQTT integration then shows one device per inverter with the sa
 | Grid consumption | Grid import total |
 | Return to grid | Grid feed-in total |
 | Solar production | PV energy total (all strings) |
-| Battery | no dedicated charge/discharge counters; use a Riemann sum (integration) helper on Battery power |
+| Battery | no dedicated charge/discharge counters; use a Riemann sum (integration) helper on Battery power. It leaves out what the inverter itself uses on battery (about 50 W on a MARSRIVA MR-SPF6.5K), so a sensor from the battery's own BMS is better if you have one |
+
+For the import of a month or a year, put a utility meter helper on *Grid import total*: the inverter's own month and
+year counters go back to 0 when it is switched off and on.
 
 ## Diagnostics
 
