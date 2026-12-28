@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.3
+
+- **A refresh button on the Overview page**, next to *Updated … ago*. It loads the latest reading, the status, today's
+  energy, the charts and the events again at once, instead of each on its own timer (up to 5 minutes), and reconnects
+  the live updates if they were offline. It asks wattwatch only: no request goes to the inverter.
+- The edge is unchanged.
+
 ## 0.8.2
 
 - The dashboard's **grid import this month** stays right after the inverter was switched off and on. That sets the

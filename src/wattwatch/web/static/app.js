@@ -118,6 +118,7 @@ const ICON = {
   chevron: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   prev: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 7-5 5 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   next: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 7 5 5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 12a7.5 7.5 0 1 1-2.3-5.4M19.5 3.6v4.2h-4.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   tick: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   check: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m8 12.4 2.7 2.6L16.2 9.4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   info: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 11v5.5M12 7.6v.1" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
@@ -1635,7 +1636,12 @@ function overviewView(main) {
   const d = dev();
   if (!d) return noDevices(main);
   const id = enc(d.id);
-  const banner = h('section', {class: 'banner card', 'aria-label': 'Inverter status'});
+  // The banner's first row stays in place (only its texts change), so the refresh button keeps its focus.
+  const bannerTitle = h('div', {class: 'banner-title'}), flowWord = h('span'), ageEl = h('span', {class: 'age'});
+  const refreshBtn = h('button', {type: 'button', class: 'icon-btn', 'aria-label': 'Refresh everything on this page', title: 'Refresh everything on this page',
+    html: ICON.refresh, onclick: () => refreshAll()});
+  const banner = h('section', {class: 'banner card', 'aria-label': 'Inverter status'},
+    h('div', {class: 'banner-main'}, bannerTitle, h('div', {class: 'banner-side'}, h('div', {class: 'banner-flow'}, flowWord, ageEl), refreshBtn)));
   const flowHost = h('div');
   const todayHost = h('div', {class: 'today'});
   const tiles = h('section', {class: 'tiles', 'aria-label': 'Readings'});
@@ -1683,10 +1689,15 @@ function overviewView(main) {
 
   const updateFlow = powerFlow(flowHost);
   const remember = (vals) => { SETPOINTS.set(d.id, {...(SETPOINTS.get(d.id) || {}), ...vals}); render(); };
-  api(`/devices/${id}/config?limit=1`, {quiet: true}).then((c) => {
-    remember({...(c?.latest?.data || {}), bms_full_capacity: c?.bms_full_capacity});
-  }).catch(() => {});
-  let reading = S.readings[d.id] || null, today = null, importStart = null, gridLostAt = null, ageEl = null, timer = 0, dayTimer = 0;
+  /* The loaders below return false when the server did not answer as it should; 404 means storage is off. */
+  async function loadSetpoints() {
+    try {
+      const c = await api(`/devices/${id}/config?limit=1`, {quiet: true});
+      remember({...(c?.latest?.data || {}), bms_full_capacity: c?.bms_full_capacity});
+      return true;
+    } catch (e) { return e.status === 404; }
+  }
+  let reading = S.readings[d.id] || null, today = null, importStart = null, gridLostAt = null, timer = 0, dayTimer = 0;
   let charts = [], chartsPV = null, lastData = null, shown = rangeBounds(), tableTimer = 0;
   const cur = () => dev() || d; // device objects are replaced on every overview refresh
 
@@ -1737,20 +1748,17 @@ function overviewView(main) {
       chips.push(h('a', {class: `chip chip-link ${bad ? 'chip-warn' : ''}`, href: `#/inverter/${id}`},
         `Cloud relay: ${CLOUD_NAMES[mode] || mode}${mode !== 'off' && c?.state ? ' · ' + c.state : ''}`));
     }
-    ageEl = h('span', {class: 'age'});
     banner.className = `banner card flow-${flow.cls}${r?.faults?.length ? ' has-fault' : ''}`;
-    fill(banner,
-      h('div', {class: 'banner-main'},
-        h('div', {class: 'banner-title'}, h('h1', null, x.name), statePill(st)),
-        h('div', {class: 'banner-flow'}, flow.word, ageEl)),
-      chips.length ? h('div', {class: 'chips'}, chips) : null,
+    fill(bannerTitle, h('h1', null, x.name), statePill(st));
+    flowWord.textContent = flow.word;
+    for (const el of [...banner.children].slice(1)) el.remove();
+    banner.append(...[chips.length ? h('div', {class: 'chips'}, chips) : null,
       st === 'offline' ? h('p', {class: 'banner-error is-warn'}, isBle(x) ? 'No Bluetooth connection to the inverter.'
         : x.status?.relay ? 'Neither the inverter\'s Wi-Fi stick nor the Bluetooth relay is connected to wattwatch.' : 'The inverter\'s Wi-Fi stick is not connected to wattwatch.',
-        r ? ' Showing the last stored reading.' : null) : null);
+        r ? ' Showing the last stored reading.' : null) : null].filter(Boolean));
     tickAge();
   }
   function tickAge() {
-    if (!ageEl) return;
     const ts = reading?.ts;
     const age = isNum(ts) ? now() - ts : null;
     const stale = age != null && age > Math.max(90, readEvery(cur()) * 4);
@@ -1831,18 +1839,20 @@ function overviewView(main) {
     try {
       const q = new URLSearchParams({from: want.from, to: want.to, points: Math.round(500 * (want.to - want.from) / span), fields: HISTORY_FIELDS});
       const data = await api(`/devices/${id}/history?${q}`, {quiet: true});
-      if (n !== loading) return;
+      if (n !== loading) return true; // a later request took over
       lastData = data; held = want;
       for (const ch of charts) ch.setData(data.rows.map((r) => ({...r})), data.bucket);
       showWindow();
       const b = data.bucket;
       rangeInfo.textContent = data.rows.length ? `${b >= 86400 ? `${b / 86400} d` : b >= 3600 ? `${b / 3600} h` : b >= 60 ? `${b / 60} min` : `${b} s`} steps` : '';
       if (live) timer = setTimeout(loadHistory, clamp(b * 1000, 15000, 300000));
+      return true;
     } catch (e) {
-      if (n !== loading) return;
+      if (n !== loading) return true;
       rangeInfo.textContent = e.status === 404 ? 'History needs [storage]' : 'Could not load, trying again';
       showWindow();
       timer = setTimeout(loadHistory, 30000);
+      return e.status === 404;
     }
   }
   async function loadEvents() {
@@ -1852,10 +1862,12 @@ function overviewView(main) {
       const g = await api(`/devices/${id}/events?kinds=grid&limit=1`, {quiet: true});
       gridLostAt = g[0] && /^Grid lost/.test(g[0].message) ? g[0].ts : null;
       renderBanner();
-    } catch { /* the list stays as it is */ }
+      return true;
+    } catch (e) { return e.status === 404; } // the list stays as it is
   }
   async function loadToday() {
     clearTimeout(dayTimer);
+    dayTimer = setTimeout(loadToday, 300000);
     try {
       const t = new Date(now() * 1000), month = new Date(t.getFullYear(), t.getMonth(), 1).getTime() / 1000;
       const [rows, first] = await Promise.all([api(`/devices/${id}/daily?days=1`, {quiet: true}),
@@ -1863,14 +1875,37 @@ function overviewView(main) {
       today = rows.find((x) => x.day === localDay(now())) || null;
       importStart = first.find((x) => isNum(x.grid_import_total))?.grid_import_total ?? null;
       renderToday();
-    } catch { /* storage off */ }
-    dayTimer = setTimeout(loadToday, 300000);
+      return true;
+    } catch (e) { return e.status === 404; }
+  }
+  async function loadLatest() {
+    try {
+      await loadOverview();
+      reading = S.readings[d.id] || reading;
+      render();
+      return true;
+    } catch { return false; }
+  }
+  /** Everything on this page again, now: each part otherwise follows its own timer (the charts and today's energy up to
+   * 5 min). It asks wattwatch, not the inverter, so it can be pressed as often as one likes. */
+  async function refreshAll() {
+    if (refreshBtn.classList.contains('is-busy')) return;
+    refreshBtn.classList.add('is-busy');
+    refreshBtn.setAttribute('aria-busy', 'true');
+    if (S.live === 'offline') connectStream(); // rather than wait for its next try
+    const done = await Promise.all([loadLatest(), loadHistory(), loadEvents(), loadToday(), loadSetpoints()]);
+    refreshBtn.classList.remove('is-busy');
+    refreshBtn.removeAttribute('aria-busy');
+    if (!banner.isConnected) return; // another page by now
+    if (done.includes(false)) toast('Could not refresh everything. Is wattwatch running?', 'error');
+    else toast(`Refreshed.${isNum(reading?.ts) ? ` The inverter was last read ${fmtAgo(now() - reading.ts)}.` : ''}`, 'ok', 3000);
   }
 
   render();
   loadHistory();
   loadEvents();
   loadToday();
+  loadSetpoints();
   if (!reading) api(`/devices/${id}/now`, {quiet: true}).then((x) => {
     if (x?.reading && !reading) { reading = {device_id: d.id, ...x.reading}; render(); }
   }).catch(() => {});
