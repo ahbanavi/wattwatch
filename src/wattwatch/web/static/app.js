@@ -94,6 +94,8 @@ const DTF = {
   shortY: {year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'},
   dayY: {year: 'numeric', month: 'short', day: 'numeric'},
   wday: {weekday: 'short', month: 'short', day: 'numeric'},
+  long: {weekday: 'long', month: 'long', day: 'numeric'},
+  dayTime: {weekday: 'short', hour: '2-digit', minute: '2-digit'},
 };
 for (const k of Object.keys(DTF)) DTF[k] = new Intl.DateTimeFormat(undefined, DTF[k].hour ? {...DTF[k], hourCycle: 'h23'} : DTF[k]); // 24-hour times in every language
 const fmtTime = (ts, f = 'full') => (isNum(ts) ? DTF[f].format(new Date(ts * 1000)) : DASH);
@@ -127,6 +129,10 @@ const ICON = {
   x: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
   balance: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h14l-3.5-3.5M20 15H6l3.5 3.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   download: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  sliders: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h2M12 17h8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="16" cy="7" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="9" cy="17" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>',
+  link: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 9.5a11 11 0 0 1 15 0M7.5 13a6.6 6.6 0 0 1 9 0" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="17" r="1.6" fill="currentColor"/></svg>',
+  battery: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7" width="15.5" height="10" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M21 10.4v3.2M6.5 10.5v3M9.8 10.5v3M13 10.5v3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
+  plug: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3.5V8M15 3.5V8M6.5 8h11v3.2a5.5 5.5 0 0 1-11 0ZM12 16.7v3.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 };
 const icon = (name, cls = 'icon') => h('span', {class: cls, html: ICON[name]});
 /** replaceChildren that skips null/false (replaceChildren itself would insert the text "null"). */
@@ -1415,22 +1421,254 @@ function describeEvent(e) {
   return {title, tone, note, context: eventContext(e)};
 }
 
-const TONE_ICON = {good: 'check', warn: 'warning', crit: 'critical', neutral: 'info'};
+/* ---- episodes: what happened, not every message ----
+   A grid cut, a full charge or a lost connection is one thing with a start and an end, but three to twenty events. episodesOf()
+   joins them. An episode: {type, events, start, last, end} and, from EPISODE[type], what to show:
+   {title, note, tone, cat, secs: how long, open: still going on, routine: only worth a line at the foot of the day, brief: its name there, [one, many]}. */
 
+class Episodes {
+  constructor() { this.list = []; this.running = new Map(); }
+  begin(key, type, e, more) {
+    const ep = {key, type, events: [e], start: e.ts, last: e.ts, end: null, ...more};
+    this.list.push(ep);
+    if (key) { const old = this.running.get(key); if (old && old.end == null) old.cut = true; this.running.set(key, ep); } // its end was not recorded
+    return ep;
+  }
+  one(type, e, more) { return Object.assign(this.begin(null, type, e, more), {end: e.ts}); }
+  /** The episode under this key, unless its last event is more than `gap` seconds before e. */
+  find(key, e, gap = Infinity) { const ep = this.running.get(key); return ep && e.ts - ep.last <= gap ? ep : null; }
+  add(ep, e) { ep.events.push(e); ep.last = e.ts; ep.stale = false; return ep; }
+  close(ep, e) { this.add(ep, e).end = e.ts; this.running.delete(ep.key); return ep; }
+  /** Connection drops: close ones make one episode, as five drops in ten minutes are one bad connection. */
+  drop(key, type, e, more) {
+    const ep = this.find(key, e, 900) || this.begin(key, type, e, {drops: [], ...more});
+    if (ep.events[ep.events.length - 1] !== e) this.add(ep, e);
+    if (ep.drops.at(-1)?.to !== null) ep.drops.push({from: e.ts, to: null}); // else a second message about the same drop
+    ep.end = null;
+    return ep;
+  }
+  back(key, e) {
+    const ep = this.running.get(key), d = ep?.drops.at(-1);
+    if (d?.to !== null) return null;
+    this.add(ep, e); d.to = ep.end = e.ts;
+    return ep;
+  }
+}
+const downtime = (ep) => ep.drops.reduce((a, d) => a + (d.to == null ? 0 : d.to - d.from), 0);
+const fmtSecs = (sec) => (sec < 90 ? `${Math.max(1, Math.round(sec))} s` : fmtDuration(sec / 3600).replace(/ 0 (min|h)$/, ''));
+/** Title, tone and importance of a connection that dropped once or often. */
+function dropWords(ep, subject, brief) {
+  const n = ep.drops.length, sum = downtime(ep), open = ep.end == null && !ep.cut;
+  const routine = !open && !ep.cut && n < 4 && sum < 600;
+  return {title: n > 1 ? `${subject} dropped ${n === 2 ? 'twice' : `${n} times`}` : open ? `${subject} is down` : `${subject} was down`, tone: routine ? 'neutral' : 'warn', cat: 'link', routine, brief, times: n,
+    secs: n > 1 ? null : sum, note: n > 1 ? `Offline for ${fmtSecs(sum)} in all, within ${fmtSecs((ep.end ?? ep.last) - ep.start)}` : null, open};
+}
+function finish(list) {
+  for (const ep of list) {
+    if (ep.stale && ep.end == null) ep.cut = true;
+    const open = ep.end == null && !ep.cut;
+    Object.assign(ep, {id: `${ep.start}|${ep.events[0].message}`, device: ep.events[0].device_id, tone: 'neutral', cat: 'app', routine: false, note: null,
+      open, secs: ep.end != null && ep.end - ep.start >= 1 ? ep.end - ep.start : null}, EPISODE[ep.type](ep));
+    if (ep.cut && !ep.routine) ep.note = [ep.note, 'its end was not recorded'].filter(Boolean).join(' · ');
+  }
+  return list.sort((a, b) => a.start - b.start);
+}
+const at = (e) => e?.data?.at || {};
+const plain = (type, cat) => (ep) => ({...describeEvent(ep.events[0]), cat, secs: null});
+const LINK_NAMES = [[/^Bluetooth relay (lost the inverter|linked)/, 'inverter', 'Bluetooth to the inverter', ['short Bluetooth drop', 'short Bluetooth drops']],
+  [/^Bluetooth relay/, 'relay', 'The Bluetooth relay', ['short relay drop', 'short relay drops']], [/^Stick|^Connected|^Disconnected/i, 'stick', 'The Wi-Fi stick', ['short stick drop', 'short stick drops']]];
+const EPISODE = {
+  grid(ep) {
+    const a = ep.events.map(at).filter((x) => isNum(x.battery_soc)), loads = a.map((x) => x.load_power).filter(isNum), from = a[0]?.battery_soc, to = a.at(-1)?.battery_soc;
+    return {title: ep.end == null && !ep.cut ? 'Grid is off, running on battery' : 'Grid cut', tone: 'warn', cat: 'grid',
+      note: [isNum(from) && (ep.end == null || from === to ? `Battery at ${fmt(from, 0)} %` : `Battery ${fmt(from, 0)} → ${fmt(to, 0)} %`), loads.length && `load ${absW(loads[0])}`].filter(Boolean).join(' · ')};
+  },
+  charge(ep) {
+    const a = ep.events.map(at).filter((x) => isNum(x.battery_soc)), open = ep.end == null && !ep.cut;
+    return {title: open ? 'Battery is charging' : 'Battery charged', tone: open ? 'neutral' : 'good', cat: 'battery', note: a.length > 1 ? `${fmt(a[0].battery_soc, 0)} → ${fmt(a.at(-1).battery_soc, 0)} %` : null};
+  },
+  state(ep) { const x = describeEvent(ep.events[0]); return {title: x.title, note: x.note, tone: x.tone, cat: 'grid', secs: null}; },
+  flag(ep) { const x = describeEvent(ep.events[0]); return {title: x.title, note: x.note, tone: x.tone, cat: 'alarm'}; },
+  resolved(ep) { const x = describeEvent(ep.events[0]); return {title: x.title, note: x.note, tone: 'good', cat: 'alarm', routine: true, brief: ['alarm over', 'alarms over'], secs: null}; },
+  guard(ep) { const x = describeEvent(ep.events[0]); return {title: x.title, note: x.note, tone: 'crit', cat: 'alarm', secs: null}; },
+  link: (ep) => dropWords(ep, ep.subject, ep.brief),
+  cloud: (ep) => dropWords(ep, 'The cloud relay', ['short cloud drop', 'short cloud drops']),
+  cloudNote(ep) { const x = describeEvent(ep.events[0]), routine = /registered|connected/.test(ep.events[0].message); return {title: x.title, note: x.note, tone: x.tone === 'good' ? 'neutral' : x.tone, cat: 'link', routine, brief: ['other message', 'other messages'], secs: null}; },
+  settings(ep) {
+    const c = ep.changes = ep.events.flatMap((e) => e.data?.changes || []).map((x) => /^(.+?): (.*) → (.*)$/.exec(x)).filter(Boolean).map(([, name, a, b]) => ({name, old: a, new: b}));
+    return {title: c.length === 1 ? `${c[0].name}: ${c[0].old} → ${c[0].new}` : c.length ? `${c.length} inverter settings changed` : 'Inverter settings read', tone: c.length ? 'warn' : 'neutral', cat: 'settings',
+      routine: !c.length || c.every((x) => /^Register /.test(x.name)), brief: ['unnamed setting', 'unnamed settings'], secs: null, open: false};
+  },
+  start(ep) {
+    const apps = ep.events.filter((e) => e.kind === 'app'), v = /wattwatch (\S+) started/.exec(apps.at(-1).message)?.[1], updated = v && ep.before && v !== ep.before;
+    return {version: v, title: updated ? `wattwatch updated to ${v}` : apps.length > 1 ? `wattwatch restarted ${apps.length} times` : 'wattwatch restarted', note: updated ? `before: ${ep.before}` : null, cat: 'app', routine: !updated, brief: ['restart', 'restarts'], times: apps.length, secs: null, open: false};
+  },
+  other: (ep) => ({...describeEvent(ep.events[0]), cat: 'app', routine: true, brief: ['other message', 'other messages'], secs: null}),
+};
+/** A day's starts are one episode when the version changed: trying a new one takes a few. */
+function joinUpdates(list) {
+  const days = new Map();
+  for (const ep of list) if (ep.type === 'start') days.set(localDay(ep.start), [...(days.get(localDay(ep.start)) || []), ep]);
+  for (const eps of days.values()) {
+    if (eps.length < 2 || eps.every((ep) => ep.routine)) continue;
+    const to = eps.at(-1), from = eps.find((ep) => ep.before)?.before, n = eps.reduce((a, ep) => a + ep.times, 0), same = to.version === from;
+    Object.assign(to, {events: eps.flatMap((ep) => ep.events), times: n, routine: same, title: same ? `wattwatch restarted ${n} times` : `wattwatch updated to ${to.version}`, note: same ? null : `before: ${from} · restarted ${n} times`});
+    for (const ep of eps.slice(0, -1)) list.splice(list.indexOf(ep), 1);
+  }
+  return list;
+}
+/** A setting that keeps going between the same two values is some automatism's doing: routine. */
+function findToggles(list) {
+  const seen = new Map();
+  for (const ep of list) if (ep.type === 'settings' && ep.changes.length === 1) {
+    const {name, old: a, new: b} = ep.changes[0], key = `${name}|${[a, b].sort()}`;
+    seen.set(key, [...(seen.get(key) || []), ep]);
+  }
+  for (const eps of seen.values()) if (eps.length > 3) {
+    for (const ep of eps) Object.assign(ep, {routine: true, tone: 'neutral', brief: ['repeating setting change', 'repeating setting changes'], note: `Goes back and forth: ${eps.length} times in the days loaded`});
+  }
+  return list;
+}
+function episodesOf(rows) {
+  const E = new Episodes();
+  let version = null, cut = null; // the last version started, the last grid cut that ended
+  for (const e of [...rows].sort((a, b) => a.ts - b.ts || (a.id || 0) - (b.id || 0))) {
+    const d = e.data || {}, k = (name) => `${e.device_id}|${name}`, msg = e.message || '', start = E.find('start', e, 120);
+    switch (e.kind) {
+      case 'grid': {
+        const ep = E.find(k('grid'), e);
+        if (/^Grid lost/.test(msg)) E.begin(k('grid'), 'grid', e); else if (ep) cut = E.close(ep, e); else E.one('grid', e, {cut: true});
+        break;
+      }
+      case 'state': { // the inverter follows the grid within a minute or two
+        const ep = E.find(k('grid'), e);
+        if (d.new === 'battery_mode' && ep && e.ts - ep.start < 180) ep.events.push(e);
+        else if (d.old === 'battery_mode' && d.new !== 'fault' && cut && e.ts - cut.end < 180) cut.events.push(e);
+        else E.one('state', e);
+        break;
+      }
+      case 'charge': {
+        const ep = E.find(k('charge'), e), on = d.new && d.new !== 'not_charging';
+        if (on) ep ? E.add(ep, e) : E.begin(k('charge'), 'charge', e); else if (ep) E.close(ep, e); else E.one('other', e);
+        break;
+      }
+      case 'fault': case 'alarm': {
+        const ep = E.find(k(e.kind), e);
+        if (d.active?.length) ep ? E.add(ep, e) : E.begin(k(e.kind), 'flag', e); else if (ep) E.close(ep, e); else E.one('resolved', e);
+        break;
+      }
+      case 'alert': {
+        const ep = E.find(k('alert ' + d.rule), e);
+        if (d.state !== 'resolved') ep ? E.add(ep, e) : E.begin(k('alert ' + d.rule), 'flag', e); else if (ep) E.close(ep, e); else E.one('resolved', e);
+        break;
+      }
+      case 'settings': { const ep = E.find(k('settings'), e, 120); ep ? E.add(ep, e) : E.begin(k('settings'), 'settings', e, {end: e.ts}); break; }
+      case 'link': {
+        const [, name, subject, brief] = LINK_NAMES.find(([re]) => re.test(msg)) || [];
+        if (!name) { E.one('other', e); break; }
+        if (/disconnected|lost|not reporting/i.test(msg)) {
+          const ep = E.drop(k(name), 'link', e, {subject, brief}), cloud = E.running.get(k('cloud'));
+          if (name === 'stick' && cloud?.drops.length === 1 && cloud.drops[0].to === null && e.ts - cloud.start < 10) { // the cloud goes with the stick
+            ep.events.unshift(...cloud.events); ep.start = Math.min(ep.start, cloud.start); ep.cloud = true;
+            E.list.splice(E.list.indexOf(cloud), 1); E.running.delete(k('cloud'));
+          }
+        } else if (!E.back(k(name), e)) start ? E.add(start, e) : E.one('other', e);
+        break;
+      }
+      case 'cloud': {
+        const stick = E.running.get(k('stick')), run = E.running.get(k('cloud'));
+        if (/^Cloud relay down/.test(msg)) { if (stick?.drops.at(-1).to === null) stick.events.push(e); else E.drop(k('cloud'), 'cloud', e); }
+        else if (/^Cloud relay connected/.test(msg)) { if (!E.back(k('cloud'), e)) stick && e.ts - stick.last < 120 ? stick.events.push(e) : start ? E.add(start, e) : E.one('cloudNote', e); }
+        else if (/^registered/.test(msg)) { const near = [run, stick, start].find((x) => x && e.ts - x.last < 120); near ? near.events.push(e) : E.one('cloudNote', e); }
+        else E.one('cloudNote', e);
+        break;
+      }
+      case 'guard': E.one('guard', e); break;
+      case 'app': {
+        const v = /wattwatch (\S+) started/.exec(msg)?.[1], ep = E.find('start', e, 900);
+        if (!v) E.one('other', e); else if (ep) E.add(ep, e); else E.begin('start', 'start', e, {end: e.ts, before: version});
+        version = v || version;
+        break;
+      }
+      default: E.one('other', e);
+    }
+  }
+  return findToggles(joinUpdates(finish(E.list)));
+}
+const CAT_ICON = {alarm: 'warning', settings: 'sliders', link: 'link', app: 'info', grid: 'plug', battery: 'battery'};
+
+/** One event, as it was recorded. */
 function eventItem(e, showDevice) {
-  const ev = describeEvent(e);
-  const extra = Array.isArray(e.data?.changes) && e.data.changes.length ? e.data.changes : null;
+  const ev = describeEvent(e), changes = Array.isArray(e.data?.changes) && e.data.changes.length ? e.data.changes : null;
   const sub = [ev.note, ev.context].filter(Boolean).join(' · ');
   return h('li', {class: `ev tone-${ev.tone}`},
-    h('span', {class: 'ev-badge'}, icon(TONE_ICON[ev.tone] in ICON ? TONE_ICON[ev.tone] : 'info')),
-    h('div', {class: 'ev-main'},
-      h('div', {class: 'ev-head'},
-        h('span', {class: 'ev-title'}, ev.title),
-        showDevice ? h('span', {class: 'ev-device'}, e.device_id === 'wattwatch' ? 'wattwatch' : devName(e.device_id)) : null,
-        h('span', {class: 'ev-when', title: fmtTime(e.ts)}, timeAgo(e.ts))),
-      sub ? h('div', {class: 'ev-sub'}, sub) : null,
-      extra ? h('ul', {class: 'ev-changes'}, extra.map((c) => h('li', null, c))) : null));
+    h('time', {class: 'ev-time', datetime: new Date(e.ts * 1000).toISOString(), title: fmtTime(e.ts)}, fmtTime(e.ts, 'timeS')), h('i', {class: 'ev-dot', 'aria-hidden': 'true'}),
+    h('div', {class: 'ev-main'}, h('span', {class: 'ev-title'}, ev.title), showDevice ? h('span', {class: 'ev-device'}, ` ${devName(e.device_id)}`) : null,
+      sub ? h('div', {class: 'ev-sub'}, sub) : null, changes ? h('ul', {class: 'ev-changes'}, changes.map((c) => h('li', null, c))) : null));
 }
+const sameDay = (a, b) => new Date(a * 1000).toDateString() === new Date(b * 1000).toDateString();
+/** How long an episode took and until when, in words. */
+function episodeTimes(ep) {
+  const until = ep.end ?? ep.last, long = isNum(ep.secs) && until - ep.start >= 60;
+  return {length: ep.open ? 'still on' : isNum(ep.secs) ? fmtSecs(ep.secs) : null, until: ep.open || !long ? null : `until ${fmtTime(until, sameDay(until, ep.start) ? 'time' : 'dayTime')}`};
+}
+const episodeBadge = (ep) => h('span', {class: 'ev-badge'}, icon(ep.tone === 'crit' ? 'critical' : CAT_ICON[ep.cat]));
+/** The battery's level around an episode, if it moved: the episode is the shaded part. points: [[time, percent], ...]. */
+function levelChart(ep, points) {
+  const end = ep.end ?? ep.last, pad = Math.max(5400, (end - ep.start) * 0.25), from = ep.start - pad, to = Math.min(end + pad, now()), near = points.filter(([t]) => t >= from && t <= to);
+  const low = Math.min(...near.map((p) => p[1])), high = Math.max(...near.map((p) => p[1])), W = 1000, H = 90;
+  if (end - ep.start < 600 || near.length < 4 || high - low < 2) return null;
+  const x = (t) => ((t - from) / (to - from) * W).toFixed(1), y = (v) => (6 + (high - v) / (high - low) * (H - 16)).toFixed(1), line = near.map(([t, v]) => `${x(t)} ${y(v)}`).join('L');
+  return h('div', {class: 'lvl'}, h('h3', null, `Battery level, ${fmt(low, 0)}–${fmt(high, 0)} %`), s('svg', {viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', role: 'img', 'aria-label': `Battery level from ${fmt(near[0][1], 0)} to ${fmt(near.at(-1)[1], 0)} percent, lowest ${fmt(low, 0)}`},
+    s('rect', {class: 'lvl-span', x: x(ep.start), y: 0, width: (x(end) - x(ep.start)).toFixed(1), height: H}), s('path', {class: 'lvl-area', d: `M${x(near[0][0])} ${H}L${line}L${x(near.at(-1)[0])} ${H}Z`}), s('path', {class: 'lvl-line', d: `M${line}`})),
+  h('div', {class: 'lvl-hours', 'aria-hidden': 'true'}, h('span', null, fmtTime(from, 'time')), h('span', null, fmtTime(to, 'time'))));
+}
+/** Everything about one episode: when, how the battery's level went meanwhile, and the single events. */
+function episodeDetail(ep, points) {
+  const {length, until} = episodeTimes(ep);
+  return h('div', {class: `ep-detail tone-${ep.tone}`},
+    h('p', {class: 'ep-when'}, `${fmtTime(ep.start, 'long')}, ${fmtTime(ep.start, 'time')}`, until ? ` ${until}` : null, length ? h('b', null, length) : null),
+    ep.note ? h('p', null, ep.note) : null, ep.changes?.length > 1 ? h('ul', {class: 'ev-changes'}, ep.changes.map((c) => h('li', null, `${c.name}: ${c.old} → ${c.new}`))) : null,
+    levelChart(ep, points), ep.events.length ? [h('h3', null, ep.events.length > 1 ? `${ep.events.length} events behind it` : 'The event behind it'), h('ul', {class: 'events'}, [...ep.events].sort((a, b) => a.ts - b.ts).map((e) => eventItem(e)))] : null);
+}
+/** An episode as a row of a list. device: say whose it is; open(ep): what a click does. */
+function episodeItem(ep, {device = false, open = null} = {}) {
+  const {length} = episodeTimes(ep), side = ep.open ? h('span', {class: `pill pill-${ep.tone === 'neutral' ? 'muted' : ep.tone}`}, 'still on') : length ? h('b', null, length) : null;
+  const row = [episodeBadge(ep), h('span', {class: 'ep-main'}, h('span', {class: 'ev-title'}, ep.title), device ? h('span', {class: 'ev-device'}, devName(ep.device)) : null, ep.note ? h('span', {class: 'ev-sub'}, ep.note) : null,
+    ep.changes?.length > 1 ? h('span', {class: 'ep-changes'}, ep.changes.map((c) => h('span', null, `${c.name}: ${c.old} → ${c.new}`))) : null), h('span', {class: 'ep-side'}, side, h('span', {class: 'ep-until'}, timeAgo(ep.start)))];
+  return h('li', {class: `ep tone-${ep.tone}`}, open ? h('button', {type: 'button', class: 'ep-row', onclick: () => open(ep)}, row) : h('div', {class: 'ep-row'}, row));
+}
+/** The routine ones of a day, counted: "4 short cloud drops, 2 restarts". */
+function routineWords(eps) {
+  const n = new Map();
+  for (const ep of eps) n.set(ep.brief[0], {n: (n.get(ep.brief[0])?.n || 0) + (ep.times || 1), ep});
+  return [...n.values()].map(({n: c, ep}) => `${c} ${ep.brief[c > 1 ? 1 : 0]}`).join(', ');
+}
+
+/** Midnight, `back` days before today. Days are counted on the calendar: one in spring has 23 hours. */
+const dayStart = (back) => { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - back); return d.getTime() / 1000; };
+
+/* ---- side panel ----
+   What is one click away opens over the right edge, so nothing on the page moves. */
+let sheet = null;
+function openSheet(title, build, sub) {
+  closeSheet();
+  const body = h('div', {class: 'sheet-body'}, build()), from = document.activeElement;
+  const el = h('dialog', {class: 'sheet', 'aria-label': title}, h('header', null, h('div', null, h('h2', null, title), sub ? h('p', null, sub) : null),
+    h('button', {type: 'button', class: 'icon-btn', 'aria-label': 'Close', html: ICON.x, onclick: () => shut()})), body);
+  const shut = () => {
+    if (!el.isConnected) return;
+    el.close(); el.remove();
+    if (sheet?.el === el) sheet = null;
+    from?.focus?.({preventScroll: true});
+  };
+  el.addEventListener('click', (e) => { if (e.target === el) shut(); }); // the backdrop
+  el.addEventListener('close', shut); // Escape
+  document.body.append(el);
+  sheet = {el, shut};
+  el.showModal();
+}
+function closeSheet() { sheet?.shut(); }
 
 /* ---- tiles ---- */
 
@@ -1648,7 +1886,7 @@ function overviewView(main) {
   const todayHost = h('div', {class: 'today'});
   const tiles = h('section', {class: 'tiles', 'aria-label': 'Readings'});
   const chartGrid = h('div', {class: 'chart-grid'});
-  const evList = h('ul', {class: 'events compact'});
+  const evList = h('ul', {class: 'eps'});
   const custom = h('form', {class: 'custom-range', hidden: S.range !== 'custom'});
   const rangeInfo = h('span', {class: 'muted small'});
   const [fromIn, toIn] = ['From', 'To'].map((label, i) => momentInput(label, rangeBounds()[i]));
@@ -1868,10 +2106,10 @@ function overviewView(main) {
       return e.status === 404;
     }
   }
+  let evTimer = 0;
   async function loadEvents() {
     try {
-      const rows = await api(`/devices/${id}/events?limit=6`, {quiet: true});
-      evList.replaceChildren(...(rows.length ? rows.map((e) => eventItem(e, false)) : [h('li', {class: 'empty small'}, 'No events yet.')]));
+      await recentEpisodes(d.id, evList);
       const g = await api(`/devices/${id}/events?kinds=grid&limit=1`, {quiet: true});
       gridLostAt = g[0] && /^Grid lost/.test(g[0].message) ? g[0].ts : null;
       renderBanner();
@@ -1968,13 +2206,11 @@ function overviewView(main) {
     event(e) {
       if (e.device_id !== d.id) return;
       if (e.kind === 'grid') gridLostAt = /^Grid lost/.test(e.message) ? e.ts : null;
-      evList.querySelector('.empty')?.remove();
-      evList.prepend(eventItem(e, false));
-      while (evList.children.length > 6) evList.lastChild.remove();
+      clearTimeout(evTimer); evTimer = setTimeout(loadEvents, 800); // its second and third event come along
       renderBanner();
     },
     tick: tickAge,
-    destroy() { clearTimeout(timer); clearTimeout(dayTimer); clearTimeout(tableTimer); waiting?.done(null); },
+    destroy() { clearTimeout(timer); clearTimeout(evTimer); clearTimeout(dayTimer); clearTimeout(tableTimer); waiting?.done(null); },
   };
 }
 
@@ -2092,55 +2328,146 @@ function energyView(main) {
 
 /* ----------------------------------------------------------------------------- events */
 
-const KNOWN_KINDS = ['grid', 'state', 'charge', 'fault', 'alarm', 'alert', 'settings', 'link', 'cloud', 'guard', 'app'];
-function eventsView(main) {
-  const f = {severity: store.get('ev.severity') || 'info', kind: '', device: ''};
-  const list = h('ul', {class: 'events'});
-  const more = h('button', {type: 'button', class: 'btn', hidden: true}, 'Load older events');
-  const count = h('span', {class: 'muted small', 'aria-live': 'polite'});
-  const sev = h('select', {id: 'f-sev'}, h('option', {value: 'info'}, 'All'), h('option', {value: 'warning'}, 'Warnings and critical'), h('option', {value: 'critical'}, 'Critical only'));
-  const kind = h('select', {id: 'f-kind'}, h('option', {value: ''}, 'All kinds'), KNOWN_KINDS.map((k) => h('option', {value: k}, humanize(k))));
-  const devSel = h('select', {id: 'f-dev'}, h('option', {value: ''}, 'All sources'), S.devices.map((x) => h('option', {value: x.id}, x.name)), h('option', {value: 'wattwatch'}, 'wattwatch itself'));
-  sev.value = f.severity;
-  const onF = () => { f.severity = sev.value; f.kind = kind.value; f.device = devSel.value; store.set('ev.severity', f.severity === 'info' ? null : f.severity); load(); };
-  for (const el of [sev, kind, devSel]) el.addEventListener('change', onF);
-  main.append(card({title: 'Events', actions: count},
-    h('div', {class: 'filters'}, h('label', {for: 'f-sev'}, 'Severity', sev), h('label', {for: 'f-kind'}, 'Kind', kind), h('label', {for: 'f-dev'}, 'Source', devSel)),
-    list, h('div', {class: 'center'}, more)));
-  const SEV = {info: 0, warning: 1, critical: 2};
-  const matches = (e) => SEV[e.severity] >= SEV[f.severity] && (!f.kind || e.kind === f.kind) && (!f.device || e.device_id === f.device);
-  let oldest = null;
-  const PAGE = 200;
-  async function load(append = false) {
-    const q = new URLSearchParams({limit: PAGE, severity: f.severity});
-    if (f.kind) q.set('kinds', f.kind);
-    if (f.device) q.set('device', f.device);
-    if (append && oldest != null) q.set('to', oldest - 1e-6);
-    try {
-      const rows = await api(`/events?${q}`);
-      if (!append) list.replaceChildren();
-      list.append(...rows.map((e) => eventItem(e, true)));
-      if (rows.length) oldest = rows[rows.length - 1].ts;
-      for (const e of rows) if (![...kind.options].some((o) => o.value === e.kind)) kind.append(h('option', {value: e.kind}, humanize(e.kind)));
-      more.hidden = rows.length < PAGE;
-      if (!list.children.length) list.append(h('li', {class: 'empty'}, 'No events match these filters.'));
-      count.textContent = `${list.querySelectorAll('.ev').length} shown`;
-    } catch { /* toast shown */ }
+const EVENT_CATS = [['grid', 'Grid'], ['battery', 'Battery'], ['alarm', 'Alarms'], ['settings', 'Settings'], ['link', 'Connection'], ['app', 'wattwatch']];
+const LEVEL = 'battery_soc', LEVEL_FIELDS = 'battery_soc,battery_power', LEVEL_STEP = 300;
+const daySummary = (x) => (!x ? null : [isNum(x.output_kwh) && `${fmt(x.output_kwh, 1)} kWh`, isNum(x.soc_min) && `battery ${x.soc_min >= 98 ? 'full' : `${fmt(x.soc_min, 0)} %`}`].filter(Boolean).join(' · '));
+const CHARGE_W = 40; // less is the pack topping itself up
+/** When the battery charged, as its power tells: [{from, to, first, level, going}]. points: the history's buckets; watts(r): into the battery. */
+function chargeRuns(points, watts) {
+  const runs = [], newest = points.at(-1)?.to ?? 0;
+  for (const r of points) {
+    if (!(watts(r) >= CHARGE_W)) continue;
+    const run = runs.at(-1);
+    if (run && r.from - run.to <= 2 * (r.to - r.from)) Object.assign(run, {to: r.to, level: r[LEVEL]}); else runs.push({from: r.from, to: r.to, first: r[LEVEL], level: r[LEVEL]});
   }
-  more.addEventListener('click', () => load(true));
-  load();
-  return {
-    event(e) {
-      if (!matches(e)) return;
-      list.querySelector('.empty')?.remove();
-      const li = eventItem(e, true);
-      li.classList.add('is-new');
-      list.prepend(li);
-      count.textContent = `${list.querySelectorAll('.ev').length} shown`;
-    },
-  };
+  return runs.map((run) => ({...run, going: run.to >= newest && now() - newest < 900})).filter((run) => run.going || run.to - run.from >= 600);
+}
+/** A charge as an episode. */
+const chargeEpisode = (run, device, more) => ({id: `charge|${run.from}`, type: 'charge', device, events: [], start: run.from, last: run.to, end: run.going ? null : run.to, secs: run.to - run.from, open: run.going, tone: 'good', cat: 'battery', routine: false,
+  title: run.going ? 'Battery is charging' : 'Battery charged', note: `${fmt(run.first, 0)} → ${fmt(run.level, 0)} %`, ...more});
+/** Adds the charges without events of their own: only some sources tell the charge stage. */
+function withCharges(eps, points, device) {
+  const known = eps.filter((ep) => ep.type === 'charge'), runs = chargeRuns(points, (r) => -r.battery_power).filter((run) => !known.some((ep) => ep.start < run.to && (ep.end ?? Infinity) > run.from));
+  return [...eps, ...runs.map((run) => chargeEpisode(run, device))].sort((a, b) => a.start - b.start);
 }
 
+const DAY_BATCH = 7;
+/** What lies behind the days of the board instead of being a bar on it: type of episode -> its class and its name in the legend. */
+const BANDS = {grid: ['off', 'Grid off', 'off now'], charge: ['charge', 'Charging', 'charging']};
+
+/**
+ * The days against the hours, newest first. Grid cuts and charging are the background of a day, as high as its row, so that what comes back
+ * every day makes a column. Everything else is a bar with its name beside it, in as many lanes as the names need.
+ * days: [{from, to, name, sum, bands, bars, hidden}]; on: what a click opens, {episode(ep), hidden(day)}. Returns {el, place}: place() after a resize.
+ */
+function dayBoard(days, on, device) {
+  const pen = document.createElement('canvas').getContext('2d'), family = getComputedStyle(document.body).fontFamily;
+  const wide = (text, weight = 600) => { pen.font = `${weight} 13px ${family}`; return pen.measureText(text).width; };
+  const rows = days.map((day) => ({day, track: h('div', {class: 'bd-track'})}));
+  function place() {
+    for (const {day, track} of rows) {
+      const w = track.clientWidth, x = (t) => clamp((t - day.from) / (day.to - day.from), 0, 1) * w, lanes = [[]], els = [], endOf = (ep) => (ep.open ? now() : ep.end ?? ep.last);
+      /** The first lane with room from a to b. */
+      const lane = (a, b) => { let i = lanes.findIndex((l) => l.every(([c, d]) => b < c || a > d)); if (i < 0) i = lanes.push([]) - 1; lanes[i].push([a - 4, b + 4]); return i; };
+      const about = (ep) => [fmtTime(ep.start, 'short'), ep.title, episodeTimes(ep).length, ep.note].filter(Boolean).join(' · ');
+      for (const ep of day.bands) {
+        const [cls, , still] = BANDS[ep.type], x0 = x(ep.start), x1 = Math.max(x(endOf(ep)), x0 + 4), text = ep.open ? still : episodeTimes(ep).length, need = wide(text || '', 450) + 8;
+        const inside = x1 - x0 >= need, next = day.bands.some((o) => o !== ep && x(o.start) < x1 + need && x(endOf(o)) > x1 - 1);
+        const beside = !inside && !next && w > 560 && x1 + need < w; // no room on a phone or before the next one: the colour has to do
+        if (beside) lanes[0].push([x1, x1 + need]); else if (inside && text) lanes[0].push([(x0 + x1 - need) / 2, (x0 + x1 + need) / 2]); // no name over it
+        els.push(h('button', {type: 'button', class: `bd-band band-${cls}${beside ? ' beside' : ''}`, style: `left:${x0}px;width:${x1 - x0}px`, title: about(ep), 'aria-label': about(ep), onclick: () => on.episode(ep)}, text && (inside || beside) ? h('span', null, text) : null));
+      }
+      for (const ep of day.bars) {
+        const x0 = x(ep.start), x1 = Math.max(x(endOf(ep)), x0 + 24), before = ep.start < day.from, after = endOf(ep) > day.to, {length} = episodeTimes(ep);
+        const name = `${ep.title}${device ? `, ${devName(ep.device)}` : ''}`, text = before ? `${name}, ${ep.open ? 'still on' : `until ${fmtTime(endOf(ep), 'time')}`}` : name, need = wide(`${text} ${before ? '' : length || ''}`) + 14;
+        const inside = x1 - x0 > need + 26, right = x1 + need < w || w - x1 > x0, room = Math.min(need, right ? w - x1 : x0) - 2; // the name is shortened where neither side has room
+        const top = 6 + 30 * lane(inside || right ? x0 : x0 - room, inside || !right ? x1 : x1 + room);
+        els.push(h('button', {type: 'button', class: `bd-bar tone-${ep.tone} ${inside ? 'in' : right ? 'after' : 'before'}${before ? ' from-before' : ''}${after ? ' goes-on' : ''}`, style: `left:${x0}px;width:${x1 - x0}px;top:${top}px`, title: about(ep), onclick: () => on.episode(ep)},
+          h('span', {class: 'bd-icon'}, icon(ep.tone === 'crit' ? 'critical' : CAT_ICON[ep.cat])), h('span', {class: 'bd-label', style: inside ? null : `max-width:${Math.max(0, room - 6)}px`}, h('span', null, text), !before && length ? h('b', null, length) : null)));
+      }
+      track.style.minHeight = `${lanes.length * 30 + 10}px`;
+      fill(track, [3, 6, 9, 12, 15, 18, 21].map((t) => h('i', {class: 'bd-line', style: `left:${t / 24 * 100}%`})), now() < day.to ? h('i', {class: 'bd-now', style: `left:${x(now())}px`}) : null, els);
+    }
+  }
+  const el = h('section', {class: 'card board'}, h('div', {class: 'bd-row bd-head', 'aria-hidden': 'true'}, h('div'), h('div', {class: 'bd-hours'}, ['00', '03', '06', '09', '12', '15', '18', '21', '24'].map((t) => h('span', null, t)))),
+    rows.map(({day, track}) => h('div', {class: 'bd-row'}, h('div', {class: 'bd-day'}, h('h2', null, day.name),
+      day.hidden.length ? h('button', {type: 'button', class: 'bd-quiet', title: routineWords(day.hidden), onclick: () => on.hidden(day)}, `${day.hidden.length} routine`) : null, h('span', null, day.sum)), track)));
+  return {el, place};
+}
+
+function eventsView(main) {
+  const d = dev(), id = d && encodeURIComponent(d.id), many = S.devices.length > 1;
+  const f = {view: store.get('ev.view') || 'highlights', cat: '', device: ''};
+  let rows = [], days = 0, since = null, first = null, points = [], board = null, timer = 0;
+  const sums = new Map(), nowHost = h('div', {hidden: true}), list = h('div', null, h('p', {class: 'muted'}, 'Loading'));
+  const more = h('button', {type: 'button', class: 'btn', hidden: true, onclick: () => load()}, 'Show earlier days');
+  const catSeg = segmented('evcat', [['', 'All'], ...EVENT_CATS], '', (v) => { f.cat = v; draw(); }, 'Kind of event');
+  const devSel = many ? h('select', {id: 'f-dev', onchange: () => { f.device = devSel.value; draw(); }}, h('option', {value: ''}, 'All sources'), S.devices.map((x) => h('option', {value: x.id}, x.name))) : null;
+  const legend = h('p', {class: 'bd-legend muted small'});
+  main.append(h('div', {class: 'page-head'}, h('h1', null, 'Events'),
+    segmented('evview', [['highlights', 'Highlights'], ['problems', 'Problems'], ['all', 'Every event']], f.view, (v) => { f.view = v; store.set('ev.view', v === 'highlights' ? null : v); draw(); }, 'What to show')),
+  h('div', {class: 'ev-tools'}, catSeg, devSel ? h('label', {for: 'f-dev'}, h('span', {class: 'sr-only'}, 'Source'), devSel) : null, legend), nowHost, list, h('div', {class: 'center'}, more));
+  const ro = new ResizeObserver(() => board?.place());
+  ro.observe(list);
+
+  /** The next days back (again: all days shown so far), with the battery's level and the daily sums. */
+  async function load(again = false) {
+    const from = dayStart(again ? days - 1 : days + DAY_BATCH - 1), to = again || !days ? now() + 60 : dayStart(days - 1);
+    const lead = from - 2 * 86400; // an episode that began just before keeps its start
+    more.disabled = true;
+    try {
+      const [evs, before, hist, daily] = await Promise.all([
+        api(`/events?from=${lead}&limit=50000${again || since == null ? '' : `&to=${since - 1e-6}`}`), api(`/events?to=${lead}&limit=1`, {quiet: true}),
+        d ? api(`/devices/${id}/history?from=${from - 7200}&to=${Math.ceil(to)}&points=${Math.round((to - from + 7200) / LEVEL_STEP)}&fields=${LEVEL_FIELDS}`, {quiet: true}).catch(() => null) : null,
+        d ? api(`/devices/${id}/daily?days=${again ? days : days + DAY_BATCH}`, {quiet: true}).catch(() => []) : []]);
+      rows = again ? evs : [...rows, ...evs];
+      since = lead;
+      if (!again) days += DAY_BATCH;
+      first = before.length ? null : rows.reduce((a, e) => Math.min(a, e.ts), Infinity);
+      const fresh = (hist?.rows || []).filter((r) => isNum(r[LEVEL])).map((r) => ({...r, from: r.t, to: r.t + hist.bucket, t: r.t + hist.bucket / 2})), last = fresh.at(-1)?.t ?? -Infinity;
+      points = again ? fresh : [...fresh, ...points.filter((r) => r.t > last)];
+      for (const x of daily) sums.set(x.day, x);
+      draw();
+    } catch (e) { if (!days) list.replaceChildren(card({title: 'Events'}, empty(e.status === 404 ? 'Events need [storage].' : 'Could not load the events.'))); } finally { more.disabled = false; }
+  }
+  const fits = (ep) => (!f.cat || ep.cat === f.cat) && (!f.device || ep.events.some((e) => e.device_id === f.device) || ep.device === f.device);
+  const quiet = (ep) => ep.routine || (ep.usual && !f.cat);
+  const notable = (ep) => fits(ep) && (f.view === 'problems' ? !ep.routine && (ep.tone === 'warn' || ep.tone === 'crit') : !quiet(ep));
+  const on = {
+    episode: (ep) => openSheet(ep.title, () => episodeDetail(ep, points.map((r) => [r.t, r[LEVEL]]))),
+    hidden: (day) => openSheet('Routine', () => h('div', null, day.hidden.map((ep) => h('section', {class: 'quiet-ep'}, h('h3', null, `${fmtTime(ep.start, 'time')} ${ep.title}`), ep.note ? h('p', {class: 'ev-sub'}, ep.note) : null, h('ul', {class: 'events'}, ep.events.map((e) => eventItem(e)))))), day.name),
+  };
+  function draw() {
+    const eps = withCharges(episodesOf(rows), points, d?.id), going = eps.filter((ep) => ep.open && notable(ep)), cards = [], catOf = new Map(eps.flatMap((ep) => ep.events.map((e) => [e, ep.cat])));
+    const during = (ep, from, to) => ep.start < to && (ep.open ? now() : ep.end ?? ep.last) >= from, isBand = (ep) => BANDS[ep.type] && !ep.cut && (!many || ep.device === d.id);
+    fill(nowHost, going.length ? card({title: 'Going on now'}, h('ul', {class: 'eps'}, going.map((ep) => episodeItem(ep, {device: many, open: on.episode})))) : null);
+    nowHost.hidden = !going.length;
+    for (let i = 0; i < days; i++) {
+      const from = dayStart(i), to = dayStart(i - 1), key = localDay(from), within = (t) => t >= from && t < to, here = eps.filter((ep) => during(ep, from, to)), long = fmtTime(from + 43200, 'long');
+      const hidden = f.view === 'highlights' ? here.filter((ep) => within(ep.start) && fits(ep) && quiet(ep)).reverse() : [], events = f.view === 'all' ? rows.filter((e) => within(e.ts) && (!f.device || e.device_id === f.device) && (!f.cat || catOf.get(e) === f.cat)).sort((a, b) => b.ts - a.ts) : [];
+      if (f.view === 'all' ? !events.length : f.cat || f.device || f.view === 'problems' ? !here.some(notable) && !hidden.length : !here.length && !sums.has(key)) continue;
+      cards.push({from, to, events, hidden, bands: here.filter(isBand), bars: here.filter((ep) => !isBand(ep) && notable(ep)), long: i === 0 ? `Today, ${long}` : i === 1 ? `Yesterday, ${long}` : long,
+        name: i === 0 ? 'Today' : i === 1 ? 'Yesterday' : fmtTime(from + 43200, 'wday'), sum: daySummary(sums.get(key))});
+    }
+    board = f.view !== 'all' && cards.length ? dayBoard(cards, on, many) : null;
+    const types = new Set(board ? cards.flatMap((x) => x.bands.map((ep) => ep.type)) : []);
+    fill(legend, Object.entries(BANDS).filter(([type]) => types.has(type)).map(([, [cls, name]]) => h('span', null, h('i', {class: `band-${cls}`}), name)));
+    fill(list, board ? board.el : cards.length ? h('div', {class: 'stack'}, cards.map((x) => card({title: x.long, sub: x.sum}, h('ul', {class: 'events cols'}, x.events.map((e) => eventItem(e, many)))))) : card({}, empty('Nothing here in the days loaded.', first == null ? 'Earlier days may have some.' : null)));
+    board?.place();
+    more.hidden = first != null && dayStart(days - 1) <= first;
+  }
+  load();
+  const reload = setInterval(() => { if (!document.hidden) load(true); }, 300000);
+  return {
+    event(e) { rows.push(e); clearTimeout(timer); timer = setTimeout(draw, 400); },
+    destroy() { clearInterval(reload); clearTimeout(timer); ro.disconnect(); closeSheet(); },
+  };
+}
+/** The latest highlights, for the overview. */
+async function recentEpisodes(id, host) {
+  const rows = await api(`/devices/${encodeURIComponent(id)}/events?limit=250`, {quiet: true}), eps = episodesOf(rows).filter((ep) => !ep.routine && !ep.usual).reverse().slice(0, 5);
+  host.replaceChildren(...(eps.length ? eps.map((ep) => episodeItem(ep)) : [h('li', {class: 'empty small'}, rows.length ? 'Nothing out of the ordinary lately.' : 'No events yet.')]));
+}
 
 /* --------------------------------------------------------------------------- inverter */
 

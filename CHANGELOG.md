@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.0
+
+- **The Events page shows what happened instead of every message.** What belongs together is one entry with a start, an
+  end and a length: a grid cut with the inverter's changes of state, a stick that was away with its cloud connection. They
+  are on a board of days against hours, where whatever comes back every day makes a column. Grid cuts and charging are a
+  light background on it. A click opens the details in a side panel, with the battery's level and the single events.
+- Three views: *Highlights*, *Problems*, and *Every event*, which is the full list as before, by day. Short cloud and
+  Bluetooth drops, restarts and settings that keep going back and forth are counted under *routine*.
+- *Recent events* on the Overview page lists the latest highlights.
+- Only the dashboard changed: the API, the events themselves and the edge are as before.
+
 ## 0.9.0
 
 - **A Bluetooth relay takes a reading when you ask for one.** The Overview page's refresh button gets a new reading in
