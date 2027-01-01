@@ -2372,7 +2372,8 @@ function dayBoard(days, on, device) {
       const about = (ep) => [fmtTime(ep.start, 'short'), ep.title, episodeTimes(ep).length, ep.note].filter(Boolean).join(' · ');
       for (const ep of day.bands) {
         const [cls, , still] = BANDS[ep.type], x0 = x(ep.start), x1 = Math.max(x(endOf(ep)), x0 + 4), text = ep.open ? still : episodeTimes(ep).length, need = wide(text || '', 450) + 8;
-        const inside = x1 - x0 >= need, beside = !inside && w > 560 && x1 + need < w; // on a phone the colour has to do
+        const inside = x1 - x0 >= need, next = day.bands.some((o) => o !== ep && x(o.start) < x1 + need && x(endOf(o)) > x1 - 1);
+        const beside = !inside && !next && w > 560 && x1 + need < w; // no room on a phone or before the next one: the colour has to do
         if (beside) lanes[0].push([x1, x1 + need]); else if (inside && text) lanes[0].push([(x0 + x1 - need) / 2, (x0 + x1 + need) / 2]); // no name over it
         els.push(h('button', {type: 'button', class: `bd-band band-${cls}${beside ? ' beside' : ''}`, style: `left:${x0}px;width:${x1 - x0}px`, title: about(ep), 'aria-label': about(ep), onclick: () => on.episode(ep)}, text && (inside || beside) ? h('span', null, text) : null));
       }
